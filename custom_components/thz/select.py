@@ -17,7 +17,7 @@ from .const import (
 from .platform_setup import async_setup_write_platform
 from .thz_device import THZDevice
 from .value_codec import THZValueCodec
-from .value_maps import SELECT_MAP
+from .value_maps import SELECT_MAP, select_slugs, state_slug
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,8 +85,12 @@ class THZSelect(THZBaseEntity, SelectEntity):
         self._decode_type = entry.get("decode_type")
 
         # Set available options based on decode_type
+        # Options are translation keys (slugs); _table_values maps them back to
+        # the SELECT_MAP values the codec works with.
+        self._table_values: dict[str, str] = {}
         if self._decode_type and self._decode_type in SELECT_MAP:
-            self._attr_options = list(SELECT_MAP[self._decode_type].values())
+            self._table_values = select_slugs(self._decode_type)
+            self._attr_options = list(self._table_values)
             _LOGGER.debug(
                 "Options for %s (%s): %s", name, self._decode_type, self._attr_options
             )
@@ -122,6 +126,7 @@ class THZSelect(THZBaseEntity, SelectEntity):
             # Use centralized codec for decoding
             option = THZValueCodec.decode_select(value_bytes, self._decode_type)
             if option:
+                option = state_slug(option)
                 self._attr_current_option = option
                 _LOGGER.debug(
                     "Decoded option for %s: %s", self.name, option
@@ -142,7 +147,9 @@ class THZSelect(THZBaseEntity, SelectEntity):
 
         try:
             # Use centralized codec for encoding
-            value_bytes = THZValueCodec.encode_select(option, self._decode_type)
+            value_bytes = THZValueCodec.encode_select(
+                self._table_values.get(option, option), self._decode_type
+            )
             _LOGGER.debug("Encoded value bytes: %s", value_bytes.hex())
 
             await self._device.async_execute(
