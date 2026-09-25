@@ -6,13 +6,16 @@ and decoding values received from the device.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import struct
-from collections.abc import Callable
 
 from .value_maps import SELECT_MAP
 
 _LOGGER = logging.getLogger(__name__)
+
+# (decode_type, value) pairs already reported as unknown.
+_REPORTED_UNKNOWN: set[tuple[str, str]] = set()
 
 
 def _dec_hex2int(raw: bytes, factor: float) -> int | float:
@@ -25,9 +28,7 @@ def _dec_hex(raw: bytes, factor: float) -> int | float:
 
 def _dec_esp_mant(raw: bytes, factor: float) -> float:
     if len(raw) != 4:
-        raise ValueError(
-            f"Invalid esp_mant length: expected 4 bytes, got {len(raw)}"
-        )
+        raise ValueError(f"Invalid esp_mant length: expected 4 bytes, got {len(raw)}")
     try:
         mant: float = struct.unpack(">f", raw)[0]
     except struct.error as err:
@@ -44,9 +45,7 @@ def _dec_hexdate(raw: bytes, factor: float) -> str:
 
 def _dec_clockdate(raw: bytes, factor: float) -> str:
     if len(raw) != 3:
-        raise ValueError(
-            f"Invalid clockdate length: expected 3 bytes, got {len(raw)}"
-        )
+        raise ValueError(f"Invalid clockdate length: expected 3 bytes, got {len(raw)}")
     year = raw[0] + 2000
     month = raw[1]
     day = raw[2]
@@ -68,8 +67,22 @@ def _dec_opmodehc(raw: bytes, factor: float) -> str:
     return SELECT_MAP.get("OpModeHC", {}).get(key, key)
 
 
-def _dec_party_time(raw: bytes, factor: float) -> int | float:
-    return int.from_bytes(raw, byteorder="big") / factor
+def _quarters_text(num: int) -> str:
+    """Format a count of quarter hours like FHEM's quaters2time ("n.a." for 0x80)."""
+    if num == 0x80:
+        return "n.a."
+    return f"{num // 4:02d}:{num % 4 * 15:02d}"
+
+
+def _dec_party_time(raw: bytes, factor: float) -> str:
+    """Decode the party register: start in the second byte, end in the first.
+
+    FHEM's "8party" rule reads both as quarter hours and shows them as
+    "HH:MM--HH:MM" (an end of 24:00 is quarter 96).
+    """
+    if len(raw) < 2:
+        return raw.hex()
+    return f"{_quarters_text(raw[1])}--{_quarters_text(raw[0])}"
 
 
 def _dec_faultmap(raw: bytes, factor: float) -> str:
@@ -203,7 +216,7 @@ def decode_raw_value(
             - "somwinmode": Map lookup for summer/winter mode.
             - "weekday": Map lookup for day of week.
             - "opmodehc": Map lookup for HC operating mode.
-            - "8party": Unsigned integer (party time in minutes).
+            - "8party": Party start and end, "HH:MM--HH:MM" (FHEM notation).
             - "faultmap": Big-endian unsigned int looked up in faultmap table.
             - "hex2time": Big-endian 2-byte decimal-encoded time → "HH:MM"
               (value/100 gives hours, value%100 gives minutes).
@@ -216,7 +229,7 @@ def decode_raw_value(
               4.39/5.39 fault-log times; see "hex2time" for the un-swapped
               2.06 equivalent).
             - Any other: Returns hexadecimal representation.
-        factor: The divisor for "hex2int", "hex", and "8party" decoding.
+        factor: The divisor for "hex2int" and "hex" decoding.
             Defaults to 1.0.
 
     Returns:
@@ -258,21 +271,35 @@ class THZValueCodec:
             Encoded bytes ready to send to device.
         """
         if decode_type == "0clean":
-            # Single byte encoding
-            return bytes([int(value)])
-        else:
-            # Standard signed integer encoding scaled by step.
-            value_int = int(value / step)
+            # One-byte value in the first data byte, padded like FHEM does
+            # ("0clean" = [8, 2] in a "<cmd>0000" message: "XX00").
+            return bytes([round(value) & 0xFF]) + bytes(max(length - 1, 0))
+        if decode_type == "4temp":
+            # FHEM "4temp" (divisor 2560): the signed value in steps sits in
+            # the high byte, e.g. -5.0 K with step 0.1 -> CE00.
+            value_int = round(value / step) * 256
             return value_int.to_bytes(length, byteorder="big", signed=True)
+        else:
+            # Standard signed integer encoding scaled by step. Round rather
+            # than truncate: value / step is often just below the integer
+            # (0.3 / 0.1 == 2.9999999999999996).
+            value_int = round(value / step)
+            # Negative values are two's complement; positive ones may use the
+            # full unsigned range (e.g. 240 min in a single byte), as in FHEM.
+            return value_int.to_bytes(length, byteorder="big", signed=value_int < 0)
 
     @staticmethod
-    def decode_number(value_bytes: bytes, step: float, decode_type: str) -> float:
+    def decode_number(
+        value_bytes: bytes, step: float, decode_type: str, signed: bool = True
+    ) -> float:
         """Decode a numeric value from device response.
 
         Args:
             value_bytes: The raw bytes from device.
             step: The step size (for scaling).
             decode_type: The decoding type.
+            signed: Whether the value is two's complement (2xx block
+                parameters carry this as ``WriteParam.signed``).
 
         Returns:
             The decoded numeric value.
@@ -286,10 +313,15 @@ class THZValueCodec:
         if decode_type == "0clean":
             # Single byte decoding
             return float(value_bytes[0])
-        else:
-            # Standard 2-byte signed integer decoding with scaling
+        if decode_type == "4temp":
             value = int.from_bytes(value_bytes, byteorder="big", signed=True)
-            return value * step
+            return value / 256 * step
+        if decode_type == "6gradient":
+            # FHEM parses "6gradient" as "hex": unsigned (00_THZ.pm).
+            signed = False
+        # Standard 2-byte integer decoding with scaling
+        value = int.from_bytes(value_bytes, byteorder="big", signed=signed)
+        return value * step
 
     @staticmethod
     def encode_select(option: str, decode_type: str | None) -> bytes:
@@ -359,20 +391,25 @@ class THZValueCodec:
             value = int.from_bytes(value_bytes, byteorder="big", signed=False)
 
         # Special case for SomWinMode: zero-pad to 2 digits
-        if decode_type == "SomWinMode":
-            value_str = str(value).zfill(2)
-        else:
-            value_str = str(value)
+        value_str = str(value).zfill(2) if decode_type == "SomWinMode" else str(value)
 
         # Map to option string
         if value_str in SELECT_MAP[decode_type]:
             return SELECT_MAP[decode_type][value_str]
 
-        _LOGGER.warning(
+        # Logged once per value: the same register is read on every poll.
+        level = (
+            logging.DEBUG
+            if (decode_type, value_str) in _REPORTED_UNKNOWN
+            else logging.WARNING
+        )
+        _REPORTED_UNKNOWN.add((decode_type, value_str))
+        _LOGGER.log(
+            level,
             "Unknown value %s for decode_type %s, available: %s",
             value_str,
             decode_type,
-            list(SELECT_MAP[decode_type].keys())
+            list(SELECT_MAP[decode_type].keys()),
         )
         return None
 

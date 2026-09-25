@@ -5,9 +5,8 @@ It creates BinarySensorEntity instances for all register map entries that
 use bit-decoded types (``bit*`` / ``nbit*``), such as compressor state,
 pump activity, filter alarms, valve positions, and similar on/off signals.
 
-These were previously exposed as regular SensorEntity values (True/False).
-The binary_sensor platform gives them proper HA device classes and enables
-native automations and notifications (e.g., filter-change reminders).
+As binary sensors they get proper HA device classes and work with native
+automations and notifications (e.g., filter-change reminders).
 """
 
 from __future__ import annotations
@@ -19,22 +18,22 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from ._typing_compat import get_runtime_data
 from .const import (
-    DOMAIN,
     ENTITY_ID_STYLE_DEFAULT,
     ENTITY_VISIBILITY_DEFAULT,
     should_hide_entity,
     should_hide_entity_by_default,
 )
+from .devices import assign_subdevices, thz_device_info
 from .entity_id_style import resolve_suggested_object_id
+from .log_once import OncePerEpisode
 from .register_maps.register_map_manager import RegisterMapManager
+from .runtime_data import THZConfigEntry
 from .value_codec import decode_raw_value
 
 if TYPE_CHECKING:
@@ -45,11 +44,6 @@ _LOGGER = logging.getLogger(__name__)
 # Read-only sensors backed by a DataUpdateCoordinator: no per-entity polling
 # and no service actions, so updates are not limited.
 PARALLEL_UPDATES = 0
-
-
-def _is_bit_decode_type(decode_type: str) -> bool:
-    """Return True if the decode type extracts a single bit (boolean value)."""
-    return decode_type.startswith("bit") or decode_type.startswith("nbit")
 
 
 def _get_device_class(name: str) -> BinarySensorDeviceClass | None:
@@ -88,7 +82,7 @@ def _get_device_class(name: str) -> BinarySensorDeviceClass | None:
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up THZ binary sensor entities from a config entry.
@@ -101,22 +95,19 @@ async def async_setup_entry(
         config_entry: The configuration entry for this integration.
         async_add_entities: Callback to add entities to Home Assistant.
     """
-    entry_data = get_runtime_data(config_entry)
-    register_manager: RegisterMapManager = entry_data["register_manager"]
-    coordinators = entry_data["coordinators"]
-    device_id = entry_data["device_id"]
-    entity_id_style = entry_data.get("entity_id_style", ENTITY_ID_STYLE_DEFAULT)
-    entity_visibility = entry_data.get("entity_visibility", ENTITY_VISIBILITY_DEFAULT)
-    entity_id_prefix = entry_data.get("entity_id_prefix")
+    entry_data = config_entry.runtime_data
+    register_manager: RegisterMapManager = entry_data.register_manager
+    device_id = entry_data.device_id
+    entity_id_style = entry_data.entity_id_style
+    entity_visibility = entry_data.entity_visibility
+    entity_id_prefix = entry_data.entity_id_prefix
 
     entities: list[THZBinarySensor] = []
     seen_sensor_names: set[str] = set()
-    all_registers = register_manager.get_all_registers()
-
-    for block, entries in all_registers.items():
-        coordinator = coordinators.get(block)
+    for block, fields in register_manager.fields().items():
+        coordinator = entry_data.polled_coordinator(block)
         if coordinator is None:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "No coordinator found for block %s, skipping binary sensors", block
             )
             continue
@@ -124,15 +115,12 @@ async def async_setup_entry(
         block_hex = block.removeprefix("pxx")
         block_bytes = bytes.fromhex(block_hex)
 
-        for entry_tuple in entries:
-            name, offset, length, decode_type, factor = entry_tuple[:5]
-            tuple_meta = entry_tuple[5] if len(entry_tuple) > 5 else {}
-
+        for read_field in fields:
             # Only handle bit-decoded entries
-            if not _is_bit_decode_type(decode_type):
+            if not read_field.is_bit:
                 continue
 
-            sensor_name = name.strip().rstrip(":")
+            sensor_name = read_field.name
 
             # Skip duplicate sensor names
             if sensor_name in seen_sensor_names:
@@ -144,26 +132,14 @@ async def async_setup_entry(
                 continue
             seen_sensor_names.add(sensor_name)
 
-            # Apply nibble-offset adjustment (same logic as sensor.py).
-            # Register offsets are nibble positions (4-bit units); two nibbles
-            # share one byte.  An even nibble offset means the value lives in
-            # the high nibble, so bit numbers must be shifted up by 4.
-            effective_decode = decode_type
-            if length == 1 and offset % 2 == 0:
-                if decode_type.startswith("bit") and not decode_type.startswith("nbit"):
-                    bitnum = int(decode_type[3:])
-                    effective_decode = f"bit{bitnum + 4}"
-                elif decode_type.startswith("nbit"):
-                    bitnum = int(decode_type[4:])
-                    effective_decode = f"nbit{bitnum + 4}"
-
             entry = {
                 "name": sensor_name,
-                "offset": offset // 2,
-                "length": (length + 1) // 2,
-                "decode": effective_decode,
-                "icon": tuple_meta.get("icon"),
-                "translation_key": tuple_meta.get("translation_key"),
+                "offset": read_field.byte_offset,
+                "length": read_field.byte_length,
+                # The flag's bit within the whole byte (high nibble: +4).
+                "decode": read_field.byte_decode_type,
+                "icon": read_field.meta.get("icon"),
+                "translation_key": read_field.translation_key,
             }
             entities.append(
                 THZBinarySensor(
@@ -177,8 +153,9 @@ async def async_setup_entry(
                 )
             )
 
-    _LOGGER.info("Created %d binary sensor entities", len(entities))
-    async_add_entities(entities, True)
+    _LOGGER.debug("Created %d binary sensor entities", len(entities))
+    assign_subdevices(entities, config_entry)
+    async_add_entities(entities)
 
 
 class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
@@ -195,6 +172,10 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
         _decode_type: Effective decode type after nibble-offset adjustment.
         _entity_name: Internal name used for unique_id and visibility checks.
     """
+
+    # The name is the entity's part only; Home Assistant prefixes the device
+    # name. Every entity has a translation key (checked in tests_ha).
+    _attr_has_entity_name = True
 
     def __init__(
         self,
@@ -228,13 +209,13 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._decode_type = entry["decode"]
         self._device_id = device_id
         self._entity_name = entry["name"]
+        self._read_problem = OncePerEpisode(_LOGGER)
 
         # Translation: set only translation_key when available so HA can look
         # up the name; setting _attr_name would block translation lookup.
         translation_key = entry.get("translation_key")
         if translation_key is not None:
             self._attr_translation_key = translation_key
-            self._attr_has_entity_name = True
             # Icon comes from icons.json (icon translations) instead of a
             # hardcoded value, per HA's icon-translations quality-scale rule.
             self._icon = None
@@ -246,8 +227,8 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._attr_device_class = _get_device_class(self._entity_name)
 
         # Visibility: hide advanced/technical entities per the configured tier
-        self._attr_entity_registry_enabled_default = (
-            not should_hide_entity(self._entity_name, entity_visibility)
+        self._attr_entity_registry_enabled_default = not should_hide_entity(
+            self._entity_name, entity_visibility
         )
 
         # Entity-ID naming style: independent of translation_key/unique_id.
@@ -281,7 +262,8 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
         try:
             payload = self.coordinator.data
             if len(payload) < self._offset + self._length:
-                _LOGGER.warning(
+                self._read_problem.log(
+                    logging.WARNING,
                     "Payload too short for binary sensor %s: "
                     "expected at least %d bytes, got %d",
                     self._entity_name,
@@ -290,15 +272,18 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
                 )
                 return None
             raw_bytes = payload[self._offset : self._offset + self._length]
-            return bool(decode_raw_value(raw_bytes, self._decode_type))
+            value = bool(decode_raw_value(raw_bytes, self._decode_type))
         except (ValueError, IndexError, TypeError) as err:
-            _LOGGER.error(
+            self._read_problem.log(
+                logging.ERROR,
                 "Error decoding binary sensor %s: %s",
                 self._entity_name,
                 err,
                 exc_info=True,
             )
             return None
+        self._read_problem.resolved()
+        return value
 
     @property
     def icon(self) -> str | None:
@@ -309,7 +294,9 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def unique_id(self) -> str | None:
         """Return a unique identifier for this entity."""
         name_slug = self._entity_name.lower().replace(" ", "_")
-        return f"thz_bin_{self._block.hex()}_{self._offset}_{name_slug}"
+        return (
+            f"thz_{self._device_id}_bin_{self._block.hex()}_{self._offset}_{name_slug}"
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -321,9 +308,18 @@ class THZBinarySensor(CoordinatorEntity, BinarySensorEntity):
             "register_decode_type": self._decode_type,
         }
 
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity to the device."""
-        return {
-            "identifiers": {(DOMAIN, self._device_id)},
-        }
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )

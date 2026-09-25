@@ -36,25 +36,18 @@ entities are created when the required data blocks are available:
   temperature writes to whichever register is currently active, using the
   same logic as HC1.
 
-- **Domestic Hot Water (DHW)**: reads current / target water temperature from
-  the ``pxxF3`` coordinator and supports ``HEAT`` mode only.  Like HC1, DHW
-  has independently-scheduled day (``p04DHWsetDayTemp``) and night
-  (``p05DHWsetNightTemp``) setpoints, plus a distinct manual-mode setpoint
-  (``p11DHWsetManualTemp``) that -- unlike HC1's manual register -- *is*
-  present on 439/539-series maps. Setting a new temperature writes to
-  whichever of the three registers is currently active, using the same
-  logic as HC1.
+Hot water is a ``water_heater`` entity (water_heater.py) and ventilation
+a ``fan`` entity (fan.py).
 
 All HC entities expose:
 
-- ``hvac_action`` (HEATING / COOLING / IDLE) when ``pxx0A0176`` is available.
+- ``hvac_action``: OFF while the circuit is in standby, otherwise HEATING /
+  COOLING / IDLE when ``pxx0A0176`` is available.
 - ``preset_mode`` when ``pOpMode`` is writable, using the device's own
   operating-mode names (``automatic``/``DAYmode``/``DHWmode``/``emergency``/
   ``manual``/``setback``/``standby`` -- see ``SELECT_MAP["2opmode"]`` in
   value_maps.py, matching FHEM's ``%OpMode`` in docs/legacy/00_THZ.pm)
   instead of HA's generic comfort/sleep/away vocabulary.
-- HC1 additionally exposes ``fan_mode`` (off / low / medium / high) when
-  ``p07FanStageDay`` is writable.
 
 ``hvac_mode`` only ever offers ``HEAT`` (plus ``COOL`` when the device
 supports active cooling) -- there is no working ``OFF`` for an individual
@@ -66,8 +59,11 @@ older 2.06 maps that omit the ``command`` field) the entity is created in
 read-only mode — ``target_temperature`` is still shown but
 ``set_temperature`` is a no-op.
 """
+
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
@@ -77,29 +73,41 @@ from homeassistant.components.climate import (
     HVACAction,
     HVACMode,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PRECISION_TENTHS, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
 
-from ._typing_compat import get_runtime_data
+from .base_entity import async_refresh_parameter
 from .const import (
     CONF_ENABLE_HC2,
     DOMAIN,
     ENTITY_ID_STYLE_DEFAULT,
-    WRITE_REGISTER_LENGTH,
-    WRITE_REGISTER_OFFSET,
 )
+from .devices import assign_subdevices, thz_device_info
 from .entity_id_style import resolve_suggested_object_id
+from .exceptions import DEVICE_ERRORS
+from .parameter_io import (
+    async_read_parameter,
+    async_write_parameter,
+    parameter_from_read,
+    parameter_length,
+    parameter_read_key,
+)
+from .register_maps.model import WriteParam
 from .value_codec import THZValueCodec, decode_raw_value
 from .value_maps import SELECT_MAP
+from .write_errors import raise_write_errors
 
 if TYPE_CHECKING:
     from ._typing_compat import AddConfigEntryEntitiesCallback
+    from .parameter_poller import ParameterPoller
+    from .register_maps.register_map_manager import RegisterMapManager
+    from .runtime_data import THZConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,26 +118,8 @@ PARALLEL_UPDATES = 1
 
 _TEMP_FACTOR = 10.0
 
-# Write-register name candidates for heat setpoints (tried in order)
-_HC1_HEAT_SETPOINT_NAMES = ["p01RoomTempDayHC1", "p01RoomTempDay"]
-_HC1_NIGHT_SETPOINT_NAMES = ["p02RoomTempNightHC1", "p02RoomTempNight"]
-_DHW_SETPOINT_NAMES = ["p04DHWsetDayTemp", "p04DHWsetTempDay"]
-_DHW_NIGHT_SETPOINT_NAMES = ["p05DHWsetNightTemp", "p05DHWsetTempNight"]
-_DHW_MANUAL_SETPOINT_NAMES = ["p11DHWsetManualTemp", "p11DHWsetTempManual"]
-
-# Write-register names for HC1 cooling (present on devices with active cooling support)
-_HC1_COOL_SWITCH_NAME = "p99CoolingHC1Switch"
-_HC1_COOL_SETPOINT_NAME = "p99CoolingHC1SetTemp"
-
-# Write-register names for HC2
-_HC2_HEAT_SETPOINT_NAMES = ["p01RoomTempDayHC2"]
-_HC2_NIGHT_SETPOINT_NAMES = ["p02RoomTempNightHC2"]
-_HC2_COOL_SWITCH_NAME = "p99CoolingHC2Switch"
-_HC2_COOL_SETPOINT_NAME = "p99CoolingHC2SetTemp"
-
-# Write-register names for global operating mode and day fan stage
+# Write-register names shared by the heating circuits.
 _OPMODE_NAME = "pOpMode"
-_FAN_STAGE_DAY_NAME = "p07FanStageDay"
 
 # decode_type key for pOpMode in SELECT_MAP (value_maps.py) -- the device's
 # own global operating-mode names ("standby", "automatic", "DAYmode",
@@ -140,295 +130,301 @@ _FAN_STAGE_DAY_NAME = "p07FanStageDay"
 # used.
 _OPMODE_DECODE_TYPE = "2opmode"
 
-# OpModeHC string value → HVACMode
-# cast(): HVACMode members are mistyped as plain `str` in some older
-# homeassistant-stubs snapshots; not a real type error.
-_OP_MODE_TO_HVAC: dict[str, HVACMode] = cast(
-    "dict[str, HVACMode]",
-    {
-        "normal": HVACMode.HEAT,
-        "setback": HVACMode.HEAT,
-        "standby": HVACMode.OFF,
-        "restart": HVACMode.HEAT,
-    },
-)
+# OpModeHC value of a heating circuit that does not heat.
+_OP_MODE_STANDBY = "standby"
 
 # Default temperature bounds used when no write entry is available
 _DEFAULT_MIN_TEMP = 10.0
 _DEFAULT_MAX_TEMP = 60.0
 
-# Fan stage ↔ HA fan mode names  (stage 0 = off/bypass, 1–3 = low/medium/high)
-_FAN_MODES: list[str] = ["off", "low", "medium", "high"]
-_FAN_MODE_TO_STAGE: dict[str, int] = {m: i for i, m in enumerate(_FAN_MODES)}
-_FAN_STAGE_TO_MODE: dict[int, str] = {i: m for i, m in enumerate(_FAN_MODES)}
-
 
 def _field_layout(
-    register_manager, block: str, field_name: str
+    register_manager: RegisterMapManager, block: str, field_name: str
 ) -> tuple[int, int] | None:
-    """Return (byte_offset, byte_length) for a named field in a register block.
+    """Return (byte_offset, byte_length) of a named field in a register block.
 
-    Converts nibble-based positions from the map (nibble_offset // 2,
-    nibble_length // 2) to byte positions used at runtime.
     Returns None if the field is not present in the merged map for this firmware.
     """
-    normalized = field_name.strip().rstrip(":")
-    for entry in register_manager.get_registers_for_block(block):
-        if entry[0].strip().rstrip(":").strip() == normalized:
-            return entry[1] // 2, max(1, entry[2] // 2)
-    return None
+    read_field = register_manager.find_field(block, field_name)
+    if read_field is None:
+        return None
+    return read_field.byte_offset, read_field.byte_length
 
 
 def _bit_field_layout(
-    register_manager, block: str, field_name: str
+    register_manager: RegisterMapManager, block: str, field_name: str
 ) -> tuple[int, int] | None:
-    """Return (byte_index, bit_index) for a named bit field in a register block.
+    """Return (byte_index, bit_index) of a named single-bit flag in a block.
 
-    The bit index is parsed from the decode_type string (e.g. ``"bit3"`` → 3).
-    Returns None if the field is not found or has no parseable bit index.
+    Returns None if the field is not found or is not a (non-negated) flag.
     """
-    normalized = field_name.strip().rstrip(":")
-    for entry in register_manager.get_registers_for_block(block):
-        if entry[0].strip().rstrip(":").strip() == normalized:
-            decode_type = entry[3]
-            if decode_type.startswith("bit") and decode_type[3:].isdigit():
-                return entry[1] // 2, int(decode_type[3:])
-    return None
+    read_field = register_manager.find_field(block, field_name)
+    if read_field is None or not read_field.decode_type.startswith("bit"):
+        return None
+    if read_field.bit is None:
+        return None
+    return read_field.byte_offset, read_field.bit
 
 
-def _get_step(entry: dict) -> float:
-    """Return the encoding step/factor from a write-register entry.
+def _get_step(entry: WriteParam) -> float:
+    """Return the encoding step of a write parameter, defaulting to 1.0."""
+    return entry.step or 1.0
 
-    Some map entries use ``"step"``, others use ``"factor"``.  Both represent
-    the same scaling value used by :class:`THZValueCodec`.
+
+def _find_entry(
+    write_registers: Mapping[str, WriteParam], names: Iterable[str]
+) -> WriteParam | None:
+    """Return the first of ``names`` that the write map has, with a command.
 
     Args:
-        entry: Write-register metadata dictionary.
-
-    Returns:
-        Floating-point step value, defaulting to 1.0.
-    """
-    raw = entry.get("step") or entry.get("factor")
-    if raw is None:
-        return 1.0
-    try:
-        return float(raw)
-    except (ValueError, TypeError):
-        return 1.0
-
-
-def _find_entry(write_registers: dict, names: list[str]) -> dict | None:
-    """Return the first write-register entry that has a ``command`` field.
-
-    Args:
-        write_registers: Full dict of writable register entries.
+        write_registers: The firmware's write parameters by name.
         names: Candidate names to look up, in priority order.
-
-    Returns:
-        The matched entry dict, or ``None`` if none found.
     """
     for name in names:
-        entry = write_registers.get(name)
-        if isinstance(entry, dict) and entry.get("command"):
+        entry = _command_entry(write_registers, name)
+        if entry is not None:
             return entry
     return None
 
 
+@dataclass(frozen=True, kw_only=True)
+class _Circuit:
+    """A climate entity described by register-map names.
+
+    Field names refer to the circuit's block in the read map; the setpoint,
+    cooling names to the write map, where the first existing name
+    of each tuple wins (the maps name some registers differently per
+    firmware).
+    """
+
+    translation_key: str
+    block: str
+    target_field: str
+    current_field: str | None = None
+    op_mode_field: str
+    # HC2's block has no operating mode on some firmwares; it then reports
+    # a fixed HEAT mode instead of being skipped.
+    op_mode_required: bool = True
+    heat_setpoint_names: tuple[str, ...]
+    heat_setpoint_required: bool = False
+    night_setpoint_names: tuple[str, ...] = ()
+    cool_switch_name: str | None = None
+    cool_setpoint_name: str | None = None
+    # Heating circuits show the pxx0A0176 status bits (hvac_action, cooling
+    # active) and the global operating mode as presets.
+    heating_circuit: bool = False
+    # Config option that enables the entity by default (None: always).
+    enabled_option: str | None = None
+
+
+_CIRCUITS = (
+    _Circuit(
+        translation_key="heating_circuit",
+        block="pxxF4",
+        current_field="insideTempRC",
+        target_field="roomSetTemp",
+        op_mode_field="hcOpMode",
+        heat_setpoint_names=("p01RoomTempDayHC1", "p01RoomTempDay"),
+        night_setpoint_names=("p02RoomTempNightHC1", "p02RoomTempNight"),
+        cool_switch_name="p99CoolingHC1Switch",
+        cool_setpoint_name="p99CoolingHC1SetTemp",
+        heating_circuit=True,
+    ),
+    _Circuit(
+        translation_key="heating_circuit_2",
+        block="pxxF5",
+        target_field="hc2SetpointTemp",
+        op_mode_field="hcOpMode",
+        op_mode_required=False,
+        heat_setpoint_names=("p01RoomTempDayHC2",),
+        heat_setpoint_required=True,
+        night_setpoint_names=("p02RoomTempNightHC2",),
+        cool_switch_name="p99CoolingHC2Switch",
+        cool_setpoint_name="p99CoolingHC2SetTemp",
+        heating_circuit=True,
+        enabled_option=CONF_ENABLE_HC2,
+    ),
+)
+
+
+@dataclass(frozen=True)
+class StatusBits:
+    """Cooling/compressor flags of the pxx0A0176 status block."""
+
+    coordinator: DataUpdateCoordinator | None
+    byte: int | None = None
+    cooling_bit: int | None = None
+    compressor_bit: int | None = None
+
+
+@dataclass(frozen=True)
+class ClimateConfig:
+    """Everything one climate entity reads and writes, resolved for a firmware.
+
+    Block fields are (byte offset, byte length) in the circuit's block.
+    """
+
+    target: tuple[int, int]
+    current: tuple[int, int] | None = None
+    op_mode: tuple[int, int] | None = None
+    heat_setpoint: WriteParam | None = None
+    night_setpoint: WriteParam | None = None
+    cool_switch: WriteParam | None = None
+    cool_setpoint: WriteParam | None = None
+    opmode: WriteParam | None = None
+    status: StatusBits | None = None
+
+
+def _command_entry(
+    write_registers: Mapping[str, WriteParam], name: str | None
+) -> WriteParam | None:
+    """Return a write parameter if it exists and has a command."""
+    entry = write_registers.get(name) if name is not None else None
+    return entry if entry is not None and entry.command else None
+
+
+def _resolve(
+    circuit: _Circuit,
+    register_manager: Any,
+    write_registers: Mapping[str, WriteParam],
+    status: StatusBits,
+) -> ClimateConfig | None:
+    """Look a circuit's fields and registers up in the firmware's maps.
+
+    Returns None (and logs why) if a required field or register is missing.
+    """
+    target = _field_layout(register_manager, circuit.block, circuit.target_field)
+    current = (
+        _field_layout(register_manager, circuit.block, circuit.current_field)
+        if circuit.current_field is not None
+        else None
+    )
+    op_mode = _field_layout(register_manager, circuit.block, circuit.op_mode_field)
+    if (
+        target is None
+        or (circuit.current_field is not None and current is None)
+        or (circuit.op_mode_required and op_mode is None)
+    ):
+        _LOGGER.error(
+            "Required fields missing from %s map; skipping %s climate entity",
+            circuit.block,
+            circuit.translation_key,
+        )
+        return None
+    if op_mode is None:
+        _LOGGER.debug(
+            "%s has no %s field; %s reports a fixed HEAT mode instead of live "
+            "per-circuit status",
+            circuit.block,
+            circuit.op_mode_field,
+            circuit.translation_key,
+        )
+
+    heat = _find_entry(write_registers, circuit.heat_setpoint_names)
+    if heat is None and circuit.heat_setpoint_required:
+        return None
+    cool_switch = _command_entry(write_registers, circuit.cool_switch_name)
+    cool_setpoint = _command_entry(write_registers, circuit.cool_setpoint_name)
+    if cool_switch is None or cool_setpoint is None:
+        # Cooling needs both the switch and the setpoint.
+        cool_switch = cool_setpoint = None
+    return ClimateConfig(
+        target=target,
+        current=current,
+        op_mode=op_mode,
+        heat_setpoint=heat,
+        night_setpoint=_find_entry(write_registers, circuit.night_setpoint_names),
+        cool_switch=cool_switch,
+        cool_setpoint=cool_setpoint,
+        opmode=(
+            _command_entry(write_registers, _OPMODE_NAME)
+            if circuit.heating_circuit
+            else None
+        ),
+        status=status if circuit.heating_circuit else None,
+    )
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up THZ climate entities from a config entry.
 
-    Creates an HC1 climate entity (from ``pxxF4`` coordinator) and a DHW
-    climate entity (from ``pxxF3`` coordinator) when the respective data
-    blocks are available.
+    Creates the HC1 (``pxxF4``) and HC2 (``pxxF5``) climate entities for
+    the blocks that are polled and whose fields the firmware's register map
+    defines.
 
     Args:
         hass: The Home Assistant instance.
         config_entry: The configuration entry for this integration.
         async_add_entities: Callback to register new entities.
     """
-    entry_data = get_runtime_data(config_entry)
-    coordinators: dict[str, DataUpdateCoordinator] = entry_data["coordinators"]
-    device = entry_data["device"]
-    device_id: str = entry_data["device_id"]
-    write_registers: dict = entry_data["write_manager"].get_all_registers()
-    register_manager = entry_data["register_manager"]
-    entity_id_style = entry_data.get("entity_id_style", ENTITY_ID_STYLE_DEFAULT)
-    entity_id_prefix = entry_data.get("entity_id_prefix")
-    enable_hc2 = bool(config_entry.data.get(CONF_ENABLE_HC2, False))
-
-    # Derive field byte-offsets and lengths from the active firmware's register map.
-    # Returns None when a field is absent; the entity is skipped in that case.
-    f4_current = _field_layout(register_manager, "pxxF4", "insideTempRC")
-    f4_target  = _field_layout(register_manager, "pxxF4", "roomSetTemp")
-    f4_opmode  = _field_layout(register_manager, "pxxF4", "hcOpMode")
-    f3_current = _field_layout(register_manager, "pxxF3", "dhwTemp")
-    f3_target  = _field_layout(register_manager, "pxxF3", "dhwSetTemp")
-    f3_opmode  = _field_layout(register_manager, "pxxF3", "dhwOpMode")
-    f5_target  = _field_layout(register_manager, "pxxF5", "hc2SetpointTemp")
-    f5_opmode  = _field_layout(register_manager, "pxxF5", "hcOpMode")
+    entry_data = config_entry.runtime_data
+    register_manager = entry_data.register_manager
+    write_registers = entry_data.write_manager.params()
 
     # Bit-field layouts for pxx0A0176 — None when not present in map
-    a176_cooling    = _bit_field_layout(register_manager, "pxx0A0176", "cooling")
-    a176_compressor = _bit_field_layout(register_manager, "pxx0A0176", "compressor")
+    cooling = _bit_field_layout(register_manager, "pxx0A0176", "cooling")
+    compressor = _bit_field_layout(register_manager, "pxx0A0176", "compressor")
+    status = StatusBits(
+        coordinator=entry_data.polled_coordinator("pxx0A0176"),
+        byte=cooling[0] if cooling else None,
+        cooling_bit=cooling[1] if cooling else None,
+        compressor_bit=compressor[1] if compressor else None,
+    )
 
     entities: list[THZClimate] = []
-
-    # Shared entries used by multiple entities
-    cooling_coord = coordinators.get("pxx0A0176")
-    opmode_entry: dict | None = write_registers.get(_OPMODE_NAME)
-    if not (isinstance(opmode_entry, dict) and opmode_entry.get("command")):
-        opmode_entry = None
-
-    # ── Heating Circuit 1 ──────────────────────────────────────────────────
-    hc1_coordinator = coordinators.get("pxxF4")
-    if hc1_coordinator is not None:
-        if f4_current is None or f4_target is None or f4_opmode is None:
-            _LOGGER.error(
-                "Required fields missing from pxxF4 map; skipping HC1 climate entity"
+    for circuit in _CIRCUITS:
+        coordinator = entry_data.polled_coordinator(circuit.block)
+        if coordinator is None:
+            continue
+        config = _resolve(circuit, register_manager, write_registers, status)
+        if config is None:
+            continue
+        entities.append(
+            THZClimate(
+                coordinator,
+                config,
+                device=entry_data.device,
+                device_id=entry_data.device_id,
+                poller=entry_data.poller,
+                coordinators=entry_data.coordinators,
+                translation_key=circuit.translation_key,
+                entity_id_style=entry_data.entity_id_style,
+                entity_id_prefix=entry_data.entity_id_prefix,
+                enabled_default=(
+                    bool(config_entry.data.get(circuit.enabled_option, False))
+                    if circuit.enabled_option is not None
+                    else True
+                ),
             )
-        else:
-            heat_entry = _find_entry(write_registers, _HC1_HEAT_SETPOINT_NAMES)
-            night_entry = _find_entry(write_registers, _HC1_NIGHT_SETPOINT_NAMES)
-            cool_switch_entry = write_registers.get(_HC1_COOL_SWITCH_NAME)
-            cool_setpoint_entry = write_registers.get(_HC1_COOL_SETPOINT_NAME)
-
-            if not (
-                isinstance(cool_switch_entry, dict)
-                and cool_switch_entry.get("command")
-                and isinstance(cool_setpoint_entry, dict)
-                and cool_setpoint_entry.get("command")
-            ):
-                cool_switch_entry = None
-                cool_setpoint_entry = None
-
-            fan_stage_entry: dict | None = write_registers.get(_FAN_STAGE_DAY_NAME)
-            if not (
-                isinstance(fan_stage_entry, dict) and fan_stage_entry.get("command")
-            ):
-                fan_stage_entry = None
-
-            entities.append(
-                THZClimate(
-                    coordinator=hc1_coordinator,
-                    cooling_coordinator=cooling_coord,
-                    device=device,
-                    device_id=device_id,
-                    translation_key="heating_circuit",
-                    current_temp_offset=f4_current[0],
-                    current_temp_length=f4_current[1],
-                    target_temp_offset=f4_target[0],
-                    target_temp_length=f4_target[1],
-                    op_mode_offset=f4_opmode[0],
-                    op_mode_length=f4_opmode[1],
-                    cooling_byte=a176_cooling[0] if a176_cooling else None,
-                    cooling_bit=a176_cooling[1] if a176_cooling else None,
-                    compressor_bit=a176_compressor[1] if a176_compressor else None,
-                    heat_setpoint_entry=heat_entry,
-                    night_setpoint_entry=night_entry,
-                    cool_switch_entry=cool_switch_entry,
-                    cool_setpoint_entry=cool_setpoint_entry,
-                    opmode_entry=opmode_entry,
-                    fan_stage_entry=fan_stage_entry,
-                    entity_id_style=entity_id_style,
-                    entity_id_prefix=entity_id_prefix,
-                )
-            )
-
-    # ── Heating Circuit 2 ──────────────────────────────────────────────────
-    hc2_coordinator = coordinators.get("pxxF5")
-    if hc2_coordinator is not None:
-        if f5_target is None:
-            _LOGGER.error(
-                "Required fields missing from pxxF5 map; skipping HC2 climate entity"
-            )
-        else:
-            if f5_opmode is None:
-                _LOGGER.debug(
-                    "pxxF5 has no hcOpMode field; HC2 climate reports a fixed "
-                    "HEAT mode instead of live per-circuit status"
-                )
-            hc2_heat_entry = _find_entry(write_registers, _HC2_HEAT_SETPOINT_NAMES)
-            hc2_night_entry = _find_entry(write_registers, _HC2_NIGHT_SETPOINT_NAMES)
-            if hc2_heat_entry is not None:
-                hc2_cool_switch_entry = write_registers.get(_HC2_COOL_SWITCH_NAME)
-                hc2_cool_setpoint_entry = write_registers.get(_HC2_COOL_SETPOINT_NAME)
-                if not (
-                    isinstance(hc2_cool_switch_entry, dict)
-                    and hc2_cool_switch_entry.get("command")
-                    and isinstance(hc2_cool_setpoint_entry, dict)
-                    and hc2_cool_setpoint_entry.get("command")
-                ):
-                    hc2_cool_switch_entry = None
-                    hc2_cool_setpoint_entry = None
-
-                entities.append(
-                    THZClimate(
-                        coordinator=hc2_coordinator,
-                        cooling_coordinator=cooling_coord,
-                        device=device,
-                        device_id=device_id,
-                        translation_key="heating_circuit_2",
-                        current_temp_offset=None,
-                        current_temp_length=None,
-                        target_temp_offset=f5_target[0],
-                        target_temp_length=f5_target[1],
-                        op_mode_offset=f5_opmode[0] if f5_opmode else None,
-                        op_mode_length=f5_opmode[1] if f5_opmode else None,
-                        enabled_default=enable_hc2,
-                        cooling_byte=a176_cooling[0] if a176_cooling else None,
-                        cooling_bit=a176_cooling[1] if a176_cooling else None,
-                        compressor_bit=a176_compressor[1] if a176_compressor else None,
-                        heat_setpoint_entry=hc2_heat_entry,
-                        night_setpoint_entry=hc2_night_entry,
-                        cool_switch_entry=hc2_cool_switch_entry,
-                        cool_setpoint_entry=hc2_cool_setpoint_entry,
-                        opmode_entry=opmode_entry,
-                        entity_id_style=entity_id_style,
-                        entity_id_prefix=entity_id_prefix,
-                    )
-                )
-
-    # ── Domestic Hot Water ─────────────────────────────────────────────────
-    dhw_coordinator = coordinators.get("pxxF3")
-    if dhw_coordinator is not None:
-        if f3_current is None or f3_target is None or f3_opmode is None:
-            _LOGGER.error(
-                "Required fields missing from pxxF3 map; skipping DHW climate entity"
-            )
-        else:
-            dhw_entry = _find_entry(write_registers, _DHW_SETPOINT_NAMES)
-            dhw_night_entry = _find_entry(write_registers, _DHW_NIGHT_SETPOINT_NAMES)
-            dhw_manual_entry = _find_entry(write_registers, _DHW_MANUAL_SETPOINT_NAMES)
-            entities.append(
-                THZClimate(
-                    coordinator=dhw_coordinator,
-                    cooling_coordinator=None,
-                    device=device,
-                    device_id=device_id,
-                    translation_key="dhw_heating",
-                    current_temp_offset=f3_current[0],
-                    current_temp_length=f3_current[1],
-                    target_temp_offset=f3_target[0],
-                    target_temp_length=f3_target[1],
-                    op_mode_offset=f3_opmode[0],
-                    op_mode_length=f3_opmode[1],
-                    heat_setpoint_entry=dhw_entry,
-                    night_setpoint_entry=dhw_night_entry,
-                    manual_setpoint_entry=dhw_manual_entry,
-                    cool_switch_entry=None,
-                    cool_setpoint_entry=None,
-                    entity_id_style=entity_id_style,
-                    entity_id_prefix=entity_id_prefix,
-                )
-            )
+        )
 
     if entities:
-        async_add_entities(entities, True)
-        _LOGGER.info("Created %d climate entities", len(entities))
+        assign_subdevices(entities, config_entry)
+        async_add_entities(entities)
+        _LOGGER.debug("Created %d climate entities", len(entities))
+    _async_remove_dhw_climate(hass, config_entry)
+
+
+@callback
+def _async_remove_dhw_climate(
+    hass: HomeAssistant, config_entry: THZConfigEntry
+) -> None:
+    """Remove the hot water climate entity; hot water is a water_heater now."""
+    registry = er.async_get(hass)
+    unique_id = f"thz_{config_entry.runtime_data.device_id}_climate_dhw_heating"
+    entity_id = registry.async_get_entity_id("climate", DOMAIN, unique_id)
+    if entity_id is None:
+        return
+    registry_entry = registry.async_get(entity_id)
+    if registry_entry is not None and registry_entry.config_entry_id == (
+        config_entry.entry_id
+    ):
+        registry.async_remove(entity_id)
+        _LOGGER.info("Removed %s: hot water is a water heater entity now", entity_id)
 
 
 def _read_temp(data: bytes, offset: int, length: int) -> float | None:
@@ -446,7 +442,7 @@ def _read_temp(data: bytes, offset: int, length: int) -> float | None:
     if len(data) < offset + length:
         return None
     try:
-        raw = data[offset:offset + length]
+        raw = data[offset : offset + length]
         value = decode_raw_value(raw, "hex2int", _TEMP_FACTOR)
         if isinstance(value, (int, float)):
             return float(value)
@@ -469,7 +465,7 @@ def _read_op_mode_raw(data: bytes, offset: int, length: int) -> str | None:
     if len(data) < offset + length:
         return None
     try:
-        raw = data[offset:offset + length]
+        raw = data[offset : offset + length]
         mode_str = decode_raw_value(raw, "opmodehc", 1.0)
         if isinstance(mode_str, str):
             return mode_str
@@ -478,21 +474,9 @@ def _read_op_mode_raw(data: bytes, offset: int, length: int) -> str | None:
     return None
 
 
-def _read_op_mode(data: bytes, offset: int, length: int) -> HVACMode:
-    """Decode the OpModeHC value and map it to an HVACMode.
-
-    Args:
-        data: Raw bytes from the coordinator.
-        offset: Byte offset of the opmode field.
-        length: Byte length of the opmode field.
-
-    Returns:
-        The corresponding :class:`HVACMode`, defaulting to ``HEAT``.
-    """
-    mode_str = _read_op_mode_raw(data, offset, length)
-    if mode_str is not None:
-        return _OP_MODE_TO_HVAC.get(mode_str, HVACMode.HEAT)
-    return HVACMode.HEAT
+def _in_standby(data: bytes, offset: int, length: int) -> bool:
+    """Return whether the circuit's OpModeHC field reads "standby"."""
+    return _read_op_mode_raw(data, offset, length) == _OP_MODE_STANDBY
 
 
 def _bit_active(data: bytes, byte_idx: int, bit_idx: int) -> bool:
@@ -512,7 +496,7 @@ def _bit_active(data: bytes, byte_idx: int, bit_idx: int) -> bool:
 
 
 class THZClimate(CoordinatorEntity, ClimateEntity):
-    """Unified climate entity for THZ heating circuits and DHW.
+    """Climate entity for a THZ heating circuit.
 
     Supports heating (always) and optional cooling (when the write-register
     map contains the cooling switch and setpoint entries).  The HVAC mode is
@@ -528,11 +512,9 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
             or ``None`` when cooling is not available.
         _cooling_target_temp: Cached cooling setpoint in °C (populated on
             first update when cooling is supported).
+        _cooling_switch_on: Last polled state of the cooling switch.
         _opmode_entry: Write-register entry for the global operating-mode
             register (``pOpMode``), or ``None`` when not available.
-        _fan_stage_entry: Write-register entry for the day fan-stage register
-            (``p07FanStageDay``), or ``None`` when not available.
-        _fan_stage_cache: Last known fan stage (0–3), populated on startup.
     """
 
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
@@ -542,26 +524,13 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
     def __init__(
         self,
         coordinator: DataUpdateCoordinator,
-        cooling_coordinator: DataUpdateCoordinator | None,
+        config: ClimateConfig,
+        *,
         device: Any,
         device_id: str,
         translation_key: str,
-        current_temp_offset: int | None,
-        current_temp_length: int | None,
-        target_temp_offset: int,
-        target_temp_length: int,
-        op_mode_offset: int | None,
-        op_mode_length: int | None,
-        heat_setpoint_entry: dict | None,
-        cool_switch_entry: dict | None,
-        cool_setpoint_entry: dict | None,
-        opmode_entry: dict | None = None,
-        fan_stage_entry: dict | None = None,
-        cooling_byte: int | None = None,
-        cooling_bit: int | None = None,
-        compressor_bit: int | None = None,
-        night_setpoint_entry: dict | None = None,
-        manual_setpoint_entry: dict | None = None,
+        poller: ParameterPoller | None = None,
+        coordinators: Mapping[str, Any] | None = None,
         entity_id_style: str = ENTITY_ID_STYLE_DEFAULT,
         entity_id_prefix: str | None = None,
         enabled_default: bool = True,
@@ -569,39 +538,18 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         """Initialise a THZ climate entity.
 
         Args:
-            coordinator: Primary DataUpdateCoordinator (pxxF4 or pxxF3).
-            cooling_coordinator: Optional coordinator for pxx0A0176 (cooling
-                status bit); only used when cooling entries are present.
+            coordinator: The circuit's block coordinator (pxxF4 or pxxF5).
+            config: The circuit's fields and registers, resolved for the
+                firmware (see ``_resolve``). Optional parts switch features
+                on: cooling needs both cooling registers, presets the
+                pOpMode register.
             device: THZDevice instance used for write operations.
             device_id: Stable device identifier for the HA device registry.
+            poller: The entry's parameter poller; it keeps the preset
+                (pOpMode) and the cooling setpoint current.
+            coordinators: The entry's block coordinators, for reading a
+                2.x parameter's block again after writing it.
             translation_key: HA translation key (e.g. ``"heating_circuit"``).
-            current_temp_offset: Byte offset of current temperature in block.
-            current_temp_length: Byte length of current temperature field.
-            target_temp_offset: Byte offset of target temperature in block.
-            target_temp_length: Byte length of target temperature field.
-            op_mode_offset: Byte offset of operating-mode field in block, or
-                ``None`` when the block has none (HC2); ``hvac_mode`` is then
-                a fixed ``HEAT``.
-            op_mode_length: Byte length of operating-mode field. Ignored when
-                ``op_mode_offset`` is ``None``.
-            heat_setpoint_entry: Write-register metadata for heat setpoint.
-            cool_switch_entry: Write-register metadata for cooling switch.
-            cool_setpoint_entry: Write-register metadata for cooling setpoint.
-            opmode_entry: Write-register metadata for the global operating-mode
-                register (``pOpMode``).  Enables preset mode when provided.
-            fan_stage_entry: Write-register metadata for the day fan-stage
-                register (``p07FanStageDay``).  Enables fan mode when provided.
-            cooling_byte: Byte index of the cooling-active bit in the
-                ``pxx0A0176`` coordinator data, or ``None`` if unavailable.
-            cooling_bit: Bit index of the cooling-active flag within
-                ``cooling_byte``, or ``None`` if unavailable.
-            compressor_bit: Bit index of the compressor-active flag within
-                ``cooling_byte``, or ``None`` if unavailable.
-            night_setpoint_entry: Write-register metadata for the night
-                setpoint sharing this circuit's heat setpoint, or ``None``
-                if the circuit has no separate night register.
-            manual_setpoint_entry: Write-register metadata for the circuit's
-                manual-mode setpoint, or ``None`` if not available.
             entity_id_style: One of the ``ENTITY_ID_STYLE_*`` values from
                 const.py. "fhem" sets ``self.entity_id`` directly (using
                 ``translation_key`` as the raw name, since a climate entity
@@ -621,33 +569,37 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         if not enabled_default:
             self._attr_entity_registry_enabled_default = False
 
-        self._cooling_coordinator = cooling_coordinator
+        status = config.status or StatusBits(coordinator=None)
+        self._cooling_coordinator = status.coordinator
         self._device = device
         self._device_id = device_id
+        self._poller = poller
+        self._coordinators: Mapping[str, Any] = coordinators or {}
 
-        self._current_temp_offset = current_temp_offset
-        self._current_temp_length = current_temp_length
-        self._target_temp_offset = target_temp_offset
-        self._target_temp_length = target_temp_length
-        self._op_mode_offset = op_mode_offset
-        self._op_mode_length = op_mode_length
+        # (byte offset, byte length) in the block; HC2 has no current
+        # temperature and may have no operating mode.
+        current, op_mode = config.current, config.op_mode
+        self._current_temp_offset: int | None = current[0] if current else None
+        self._current_temp_length: int | None = current[1] if current else None
+        self._target_temp_offset, self._target_temp_length = config.target
+        self._op_mode_offset: int | None = op_mode[0] if op_mode else None
+        self._op_mode_length: int | None = op_mode[1] if op_mode else None
 
-        self._heat_setpoint_entry = heat_setpoint_entry
-        self._night_setpoint_entry = night_setpoint_entry
-        self._manual_setpoint_entry = manual_setpoint_entry
-        self._cool_switch_entry = cool_switch_entry
-        self._cool_setpoint_entry = cool_setpoint_entry
-        self._cooling_byte = cooling_byte
-        self._cooling_bit = cooling_bit
-        self._compressor_bit = compressor_bit
+        self._heat_setpoint_entry = config.heat_setpoint
+        self._night_setpoint_entry = config.night_setpoint
+        self._cool_switch_entry = config.cool_switch
+        self._cool_setpoint_entry = config.cool_setpoint
+        self._cooling_byte = status.byte
+        self._cooling_bit = status.cooling_bit
+        self._compressor_bit = status.compressor_bit
 
-        # Cached cooling setpoint (populated on first device read)
+        # Last polled cooling setpoint, cooling switch and preset (see
+        # async_added_to_hass).
         self._cooling_target_temp: float | None = None
+        self._cooling_switch_on: bool | None = None
 
-        # Optional write entries for preset mode and fan mode
-        self._opmode_entry = opmode_entry
-        self._fan_stage_entry = fan_stage_entry
-        self._fan_stage_cache: int | None = None
+        # Optional write entry for the preset mode
+        self._opmode_entry = config.opmode
         self._op_mode_cache: str | None = None
 
         self._attr_translation_key = translation_key
@@ -678,7 +630,8 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         # The device's real "off" is the global pOpMode standby state, which
         # is exposed via preset_mode instead.
         self._supports_cooling = (
-            cool_switch_entry is not None and cool_setpoint_entry is not None
+            self._cool_switch_entry is not None
+            and self._cool_setpoint_entry is not None
         )
         # HVACMode/ClimateEntityFeature members are mistyped as plain `str`/
         # `int` in some older homeassistant-stubs snapshots; not real type
@@ -691,12 +644,12 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         # TARGET_TEMPERATURE feature is available whenever we have a heat
         # setpoint command OR cooling is supported (then both heat/cool temps
         # are settable depending on the current mode)
-        if heat_setpoint_entry is not None or self._supports_cooling:
+        if self._heat_setpoint_entry is not None or self._supports_cooling:
             self._attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
         else:
             self._attr_supported_features = ClimateEntityFeature(0)
 
-        if opmode_entry is not None:
+        if self._opmode_entry is not None:
             self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
             # Use the device's own mode names directly (sorted the same way
             # FHEM's setList did: case-insensitively) instead of mapping onto
@@ -705,17 +658,13 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
                 SELECT_MAP[_OPMODE_DECODE_TYPE].values(), key=str.lower
             )
 
-        if fan_stage_entry is not None:
-            self._attr_supported_features |= ClimateEntityFeature.FAN_MODE
-            self._attr_fan_modes = list(_FAN_MODES)
-
         # Temperature bounds from heat setpoint entry
-        if heat_setpoint_entry is not None:
+        if self._heat_setpoint_entry is not None:
             self._attr_min_temp = float(
-                heat_setpoint_entry.get("min") or _DEFAULT_MIN_TEMP
+                self._heat_setpoint_entry.min or _DEFAULT_MIN_TEMP
             )
             self._attr_max_temp = float(
-                heat_setpoint_entry.get("max") or _DEFAULT_MAX_TEMP
+                self._heat_setpoint_entry.max or _DEFAULT_MAX_TEMP
             )
         else:
             self._attr_min_temp = _DEFAULT_MIN_TEMP
@@ -724,7 +673,13 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
     # ── Coordinator subscription helpers ───────────────────────────────────
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to coordinator updates and read initial cooling setpoint."""
+        """Subscribe to the coordinators and to the polled parameters.
+
+        The preset (pOpMode) and the cooling setpoint are write-map
+        parameters: the poller reads them every write interval and after a
+        write, so a change made at the heat pump or through another entity
+        (the pOpMode select, the other circuit) shows up here too.
+        """
         await super().async_added_to_hass()
 
         # Subscribe to the optional cooling-status coordinator
@@ -735,17 +690,36 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
                 )
             )
 
-        # Populate the cooling setpoint cache on startup
-        if self._supports_cooling:
-            await self._async_read_cooling_setpoint()
-
-        # Populate the fan stage cache on startup
-        if self._fan_stage_entry is not None:
-            await self._async_read_fan_stage()
-
-        # Populate the global operating-mode (pOpMode) cache on startup
+        if self._supports_cooling and self._cool_setpoint_entry is not None:
+            self._subscribe_parameter(
+                self._cool_setpoint_entry, self._apply_cooling_setpoint
+            )
+        if self._supports_cooling and self._cool_switch_entry is not None:
+            self._subscribe_parameter(
+                self._cool_switch_entry, self._apply_cooling_switch
+            )
         if self._opmode_entry is not None:
-            await self._async_read_op_mode()
+            self._subscribe_parameter(self._opmode_entry, self._apply_op_mode)
+
+    def _subscribe_parameter(
+        self, entry: WriteParam, apply: Callable[[bytes], None]
+    ) -> None:
+        """Hand every poller result of ``entry`` to ``apply``."""
+        poller = self._poller
+        if poller is None:
+            return
+        key = parameter_read_key(entry)
+
+        @callback
+        def _handle(raw: bytes | None) -> None:
+            if raw:
+                apply(parameter_from_read(entry, raw))
+                self.async_write_ha_state()
+
+        self.async_on_remove(poller.async_subscribe(key, _handle))
+        raw = poller.data.get(key)
+        if raw:
+            apply(parameter_from_read(entry, raw))
 
     @callback
     def _handle_cooling_coordinator_update(self) -> None:
@@ -758,14 +732,14 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
     def min_temp(self) -> float:
         """Return the minimum settable temperature for the current HVAC mode."""
         if self.hvac_mode == HVACMode.COOL and self._cool_setpoint_entry:
-            return float(self._cool_setpoint_entry.get("min") or _DEFAULT_MIN_TEMP)
+            return float(self._cool_setpoint_entry.min or _DEFAULT_MIN_TEMP)
         return self._attr_min_temp
 
     @property
     def max_temp(self) -> float:
         """Return the maximum settable temperature for the current HVAC mode."""
         if self.hvac_mode == HVACMode.COOL and self._cool_setpoint_entry:
-            return float(self._cool_setpoint_entry.get("max") or _DEFAULT_MAX_TEMP)
+            return float(self._cool_setpoint_entry.max or _DEFAULT_MAX_TEMP)
         return self._attr_max_temp
 
     # ── ClimateEntity properties ────────────────────────────────────────────
@@ -812,46 +786,54 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
     def hvac_mode(self) -> HVACMode:
         """Return the current HVAC mode.
 
-        Logic:
-        1. If cooling is supported and the ``cooling`` bit in the
-           ``pxx0A0176`` coordinator is set → ``COOL``.
-        2. Otherwise decode ``opmodehc`` from the primary coordinator block
-           and map it to ``HEAT`` or ``OFF``.
+        ``COOL`` while the cooling switch is on, otherwise ``HEAT``: the only
+        modes in ``hvac_modes``. Until the switch has been read, the
+        ``cooling`` bit in the ``pxx0A0176`` coordinator stands in for it.
+        Whether the pump actually cools is ``hvac_action``; a circuit in
+        standby shows as ``hvac_action`` ``OFF``, since this entity cannot
+        switch it off.
 
         Returns:
             Current :class:`HVACMode`.
         """
-        # Check cooling-active bit first (only when cooling entries are present)
-        if self._supports_cooling and self._cooling_coordinator is not None:
-            # The cooling coordinator's DataUpdateCoordinator is untyped
-            # generic; its .data is always bytes at runtime for this entity.
-            cool_data = cast("bytes | None", self._cooling_coordinator.data)
-            if (
-                cool_data is not None
-                and self._cooling_byte is not None
-                and self._cooling_bit is not None
-                and _bit_active(cool_data, self._cooling_byte, self._cooling_bit)
-            ):
-                return HVACMode.COOL
+        if self._supports_cooling and self._cooling_switch_on is not None:
+            return HVACMode.COOL if self._cooling_switch_on else HVACMode.HEAT
+        if self._supports_cooling and self._status_bit(self._cooling_bit):
+            return HVACMode.COOL
+        return HVACMode.HEAT
 
-        # Fall back to hcOpMode / dhwOpMode (HC2 has no such field)
-        if (
-            self.coordinator.data is None
-            or self._op_mode_offset is None
-            or self._op_mode_length is None
-        ):
-            return HVACMode.HEAT
-        return _read_op_mode(
-            self.coordinator.data,
-            self._op_mode_offset,
-            self._op_mode_length,
+    def _status_data(self) -> bytes | None:
+        """Return the pxx0A0176 status block, or None if there is none yet."""
+        if self._cooling_coordinator is None:
+            return None
+        # The cooling coordinator's DataUpdateCoordinator is untyped
+        # generic; its .data is always bytes at runtime for this entity.
+        return cast("bytes | None", self._cooling_coordinator.data)
+
+    def _status_bit(self, bit: int | None) -> bool:
+        """Return whether ``bit`` of the status byte is set."""
+        data = self._status_data()
+        return (
+            data is not None
+            and self._cooling_byte is not None
+            and bit is not None
+            and _bit_active(data, self._cooling_byte, bit)
         )
+
+    def _circuit_in_standby(self) -> bool:
+        """Return whether the circuit's hcOpMode is standby (HC2 has none)."""
+        data = self.coordinator.data
+        if data is None or self._op_mode_offset is None or self._op_mode_length is None:
+            return False
+        return _in_standby(data, self._op_mode_offset, self._op_mode_length)
 
     @property
     def hvac_action(self) -> HVACAction | None:
         """Return the current HVAC action.
 
-        Reads the compressor and cooling bits from the ``pxx0A0176``
+        - Circuit in standby (hcOpMode) → ``OFF``
+
+        Otherwise from the compressor and cooling bits of the ``pxx0A0176``
         coordinator:
 
         - Cooling bit set → ``COOLING``
@@ -861,25 +843,13 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         Returns:
             Current :class:`HVACAction`, or ``None`` if status is unavailable.
         """
-        if self._cooling_coordinator is None:
+        if self._circuit_in_standby():
+            return HVACAction.OFF
+        if self._status_data() is None:
             return None
-        # The cooling coordinator's DataUpdateCoordinator is untyped
-        # generic; its .data is always bytes at runtime for this entity.
-        cool_data = cast("bytes | None", self._cooling_coordinator.data)
-        if cool_data is None:
-            return None
-        if (
-            self._supports_cooling
-            and self._cooling_byte is not None
-            and self._cooling_bit is not None
-            and _bit_active(cool_data, self._cooling_byte, self._cooling_bit)
-        ):
+        if self._supports_cooling and self._status_bit(self._cooling_bit):
             return HVACAction.COOLING
-        if (
-            self._cooling_byte is not None
-            and self._compressor_bit is not None
-            and _bit_active(cool_data, self._cooling_byte, self._compressor_bit)
-        ):
+        if self._status_bit(self._compressor_bit):
             return HVACAction.HEATING
         return HVACAction.IDLE
 
@@ -888,10 +858,10 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         """Return the current global operating mode (pOpMode).
 
         This reflects the last known value of the ``pOpMode`` register itself
-        (cached via ``_async_read_op_mode``), using the device's own mode
+        (kept current by the parameter poller), using the device's own mode
         name -- e.g. ``"DAYmode"``, ``"setback"``, ``"standby"``,
         ``"automatic"``, ``"DHWmode"``, ``"manual"``, or ``"emergency"``. Note
-        this is a device-wide setting shared by HC1, HC2, and DHW alike (not
+        this is a device-wide setting shared by HC1, HC2 and hot water alike (not
         derived from this entity's own per-circuit ``hcOpMode``/``dhwOpMode``
         block, which only distinguishes normal/setback/standby/restart and
         can't represent all seven pOpMode states).
@@ -903,22 +873,6 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         if self._opmode_entry is None:
             return None
         return self._op_mode_cache
-
-    @property
-    def fan_mode(self) -> str | None:
-        """Return the current fan mode.
-
-        Returns the fan mode string corresponding to the last known day fan
-        stage (0 = off, 1 = low, 2 = medium, 3 = high).
-
-        Returns:
-            Fan mode string, or ``None`` if unsupported or unknown.
-        """
-        if self._fan_stage_entry is None:
-            return None
-        if self._fan_stage_cache is None:
-            return None
-        return _FAN_STAGE_TO_MODE.get(self._fan_stage_cache)
 
     # ── ClimateEntity service calls ─────────────────────────────────────────
 
@@ -991,84 +945,27 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         if self._opmode_entry is None:
             return
         if preset_mode not in (self._attr_preset_modes or []):
-            _LOGGER.warning(
-                "Unknown preset mode '%s' for %s", preset_mode, self.name
-            )
+            _LOGGER.warning("Unknown preset mode '%s' for %s", preset_mode, self.name)
             return
-        try:
-            value_bytes = THZValueCodec.encode_select(
-                preset_mode, _OPMODE_DECODE_TYPE
-            )
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(self._opmode_entry["command"]),
-                value_bytes,
-            )
-            self._op_mode_cache = preset_mode
-            self.async_write_ha_state()
-            await self.coordinator.async_request_refresh()
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.error(
-                "Error setting preset mode for %s: %s", self.name, err, exc_info=True
-            )
+        with raise_write_errors(self.name):
+            value_bytes = THZValueCodec.encode_select(preset_mode, _OPMODE_DECODE_TYPE)
+            await async_write_parameter(self._device, self._opmode_entry, value_bytes)
+        self._op_mode_cache = preset_mode
+        self.async_write_ha_state()
+        await self._async_refresh_parameter(self._opmode_entry)
+        await self.coordinator.async_request_refresh()
 
-    async def async_set_fan_mode(self, fan_mode: str) -> None:
-        """Set the day ventilation fan stage.
-
-        Writes the ``p07FanStageDay`` register with the stage number that
-        corresponds to the requested fan mode:
-
-        - ``off``    → stage 0 (bypass / minimum)
-        - ``low``    → stage 1
-        - ``medium`` → stage 2
-        - ``high``   → stage 3
-
-        Args:
-            fan_mode: One of ``off``, ``low``, ``medium``, or ``high``.
-        """
-        if self._fan_stage_entry is None:
-            return
-        stage = _FAN_MODE_TO_STAGE.get(fan_mode)
-        if stage is None:
-            _LOGGER.warning("Unknown fan mode '%s' for %s", fan_mode, self.name)
-            return
-        entry = self._fan_stage_entry
-        step = _get_step(entry)
-        decode_type = entry.get("decode_type", "1clean")
-        try:
-            value_bytes = THZValueCodec.encode_number(float(stage), step, decode_type)
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(entry["command"]),
-                value_bytes,
-            )
-            await self._async_read_fan_stage()
-            self.async_write_ha_state()
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.error(
-                "Error setting fan mode for %s: %s", self.name, err, exc_info=True
-            )
-
-    # ── Private write helpers ───────────────────────────────────────────────
-
-    async def _async_read_setpoint(self, entry: dict) -> float | None:
+    async def _async_read_setpoint(self, entry: WriteParam) -> float | None:
         """Read a heat-setpoint register's current value directly from the device."""
         step = _get_step(entry)
-        decode_type = entry.get("decode_type", "5temp")
+        decode_type = entry.decode_type
         try:
-            value_bytes = await self._device.async_execute(
-                self.hass,
-                self._device.read_value,
-                bytes.fromhex(entry["command"]),
-                "get",
-                WRITE_REGISTER_OFFSET,
-                WRITE_REGISTER_LENGTH,
-            )
+            value_bytes = await async_read_parameter(self._device, entry)
             if value_bytes:
-                return THZValueCodec.decode_number(value_bytes, step, decode_type)
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
+                return THZValueCodec.decode_number(
+                    value_bytes, step, decode_type, entry.signed
+                )
+        except (ValueError, TypeError, *DEVICE_ERRORS) as err:
             _LOGGER.warning(
                 "Could not read setpoint register for %s: %s", self.name, err
             )
@@ -1077,18 +974,14 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
     async def _async_write_heat_setpoint(self, temperature: float) -> None:
         """Write the heating setpoint that is currently driving roomSetTemp.
 
-        HC1/HC2/DHW each have multiple independently-writable setpoint
-        registers -- day and night always, plus a distinct manual-mode
-        register on firmware maps that have one (e.g. DHW's
-        p11DHWsetManualTemp -- HC1/HC2 have no such register wired up here,
-        since their MANUAL MODE sets a flow temperature, a different
-        physical quantity from the room-temperature day/night setpoints,
-        not a valid matching candidate at all). The
+        HC1 and HC2 each have independently-writable day and night setpoint
+        registers (their MANUAL MODE sets a flow temperature, a different
+        physical quantity, so it is no candidate here). The
         device itself decides which register is currently in effect; always
         writing the day register silently no-ops from the user's point of
         view whenever a different one is actually active. Instead, read
         every candidate register fresh and write to whichever single one
-        currently matches the live roomSetTemp/dhwTemp target reading,
+        currently matches the live roomSetTemp target reading,
         falling back to day if none match unambiguously (e.g. right at a
         day/night transition, or if the active mode uses a register this
         integration doesn't know about).
@@ -1098,18 +991,16 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
         """
         active_temp = self.target_temperature
         day_entry = self._heat_setpoint_entry
-        candidates: list[tuple[str, dict]] = []
+        candidates: list[tuple[str, WriteParam]] = []
         if day_entry is not None:
             candidates.append(("day", day_entry))
         if self._night_setpoint_entry is not None:
             candidates.append(("night", self._night_setpoint_entry))
-        if self._manual_setpoint_entry is not None:
-            candidates.append(("manual", self._manual_setpoint_entry))
 
         target_label, target_entry = "day", day_entry
 
         if len(candidates) > 1 and active_temp is not None:
-            matches: list[tuple[str, dict]] = []
+            matches: list[tuple[str, WriteParam]] = []
             for label, entry in candidates:
                 value = await self._async_read_setpoint(entry)
                 if value is not None and abs(value - active_temp) < 0.05:
@@ -1128,25 +1019,23 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
             return
 
         step = _get_step(target_entry)
-        decode_type = target_entry.get("decode_type", "5temp")
+        decode_type = target_entry.decode_type
 
         _LOGGER.debug(
             "Writing heat setpoint %.1f °C to %s (cmd=%s, step=%s, register=%s)",
-            temperature, self.name, target_entry["command"], step, target_label,
+            temperature,
+            self.name,
+            target_entry.command,
+            step,
+            target_label,
         )
-        try:
-            value_bytes = THZValueCodec.encode_number(temperature, step, decode_type)
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(target_entry["command"]),
-                value_bytes,
+        with raise_write_errors(self.name):
+            value_bytes = THZValueCodec.encode_number(
+                temperature, step, decode_type, parameter_length(target_entry)
             )
-            await self.coordinator.async_request_refresh()
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.error(
-                "Error writing heat setpoint for %s: %s", self.name, err, exc_info=True
-            )
+            await async_write_parameter(self._device, target_entry, value_bytes)
+        await self._async_refresh_parameter(target_entry)
+        await self.coordinator.async_request_refresh()
 
     async def _async_write_cool_setpoint(self, temperature: float) -> None:
         """Write the cooling setpoint to the device.
@@ -1163,25 +1052,23 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
 
         entry = self._cool_setpoint_entry
         step = _get_step(entry)
-        decode_type = entry.get("decode_type", "5temp")
+        decode_type = entry.decode_type
 
         _LOGGER.debug(
             "Writing cool setpoint %.1f °C to %s (cmd=%s, step=%s)",
-            temperature, self.name, entry["command"], step,
+            temperature,
+            self.name,
+            entry.command,
+            step,
         )
-        try:
-            value_bytes = THZValueCodec.encode_number(temperature, step, decode_type)
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(entry["command"]),
-                value_bytes,
+        with raise_write_errors(self.name):
+            value_bytes = THZValueCodec.encode_number(
+                temperature, step, decode_type, parameter_length(entry)
             )
-            await self._async_read_cooling_setpoint()
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.error(
-                "Error writing cool setpoint for %s: %s", self.name, err, exc_info=True
-            )
+            await async_write_parameter(self._device, entry, value_bytes)
+        self._apply_cooling_setpoint(value_bytes)
+        self.async_write_ha_state()
+        await self._async_refresh_parameter(entry)
 
     async def _async_set_cooling_switch(self, *, enabled: bool) -> None:
         """Enable or disable the cooling switch.
@@ -1194,107 +1081,71 @@ class THZClimate(CoordinatorEntity, ClimateEntity):
 
         _LOGGER.debug(
             "Setting cooling switch on %s to %s (cmd=%s)",
-            self.name, enabled, self._cool_switch_entry["command"],
+            self.name,
+            enabled,
+            self._cool_switch_entry.command,
         )
-        try:
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(self._cool_switch_entry["command"]),
+        with raise_write_errors(self.name):
+            await async_write_parameter(
+                self._device,
+                self._cool_switch_entry,
                 THZValueCodec.encode_switch(enabled),
             )
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.error(
-                "Error setting cooling switch for %s: %s", self.name, err, exc_info=True
-            )
+        self._cooling_switch_on = enabled
+        await self._async_refresh_parameter(self._cool_switch_entry)
 
-    async def _async_read_cooling_setpoint(self) -> None:
-        """Read and cache the current cooling setpoint from the device."""
-        if self._cool_setpoint_entry is None:
-            return
-
+    def _apply_cooling_setpoint(self, value_bytes: bytes) -> None:
+        """Decode the cooling setpoint register into the cached target."""
         entry = self._cool_setpoint_entry
-        step = _get_step(entry)
-        decode_type = entry.get("decode_type", "5temp")
-
-        try:
-            value_bytes = await self._device.async_execute(
-                self.hass,
-                self._device.read_value,
-                bytes.fromhex(entry["command"]),
-                "get",
-                WRITE_REGISTER_OFFSET,
-                WRITE_REGISTER_LENGTH,
-            )
-            if value_bytes:
-                self._cooling_target_temp = THZValueCodec.decode_number(
-                    value_bytes, step, decode_type
-                )
-                _LOGGER.debug(
-                    "Cached cooling setpoint for %s: %.1f °C",
-                    self.name, self._cooling_target_temp,
-                )
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
-            _LOGGER.warning(
-                "Could not read cooling setpoint for %s: %s", self.name, err
-            )
-
-    async def _async_read_fan_stage(self) -> None:
-        """Read and cache the current day fan stage from the device."""
-        if self._fan_stage_entry is None:
+        if entry is None:
             return
-        entry = self._fan_stage_entry
-        step = _get_step(entry)
-        decode_type = entry.get("decode_type", "1clean")
         try:
-            value_bytes = await self._device.async_execute(
-                self.hass,
-                self._device.read_value,
-                bytes.fromhex(entry["command"]),
-                "get",
-                WRITE_REGISTER_OFFSET,
-                WRITE_REGISTER_LENGTH,
+            self._cooling_target_temp = THZValueCodec.decode_number(
+                value_bytes, _get_step(entry), entry.decode_type, entry.signed
             )
-            if value_bytes:
-                raw = THZValueCodec.decode_number(value_bytes, step, decode_type)
-                self._fan_stage_cache = int(raw)
-                _LOGGER.debug(
-                    "Cached fan stage for %s: %d", self.name, self._fan_stage_cache
-                )
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
+        except (ValueError, TypeError) as err:
             _LOGGER.warning(
-                "Could not read fan stage for %s: %s", self.name, err
+                "Could not decode cooling setpoint for %s: %s", self.name, err
             )
 
-    async def _async_read_op_mode(self) -> None:
-        """Read and cache the current global operating mode (pOpMode)."""
-        if self._opmode_entry is None:
-            return
-        entry = self._opmode_entry
+    def _apply_cooling_switch(self, value_bytes: bytes) -> None:
+        """Decode the cooling switch register into the cached state."""
         try:
-            async with self._device.lock:
-                value_bytes = await self.hass.async_add_executor_job(
-                    self._device.read_value,
-                    bytes.fromhex(entry["command"]),
-                    "get",
-                    WRITE_REGISTER_OFFSET,
-                    WRITE_REGISTER_LENGTH,
-                )
-            if value_bytes:
-                self._op_mode_cache = THZValueCodec.decode_select(
-                    value_bytes, _OPMODE_DECODE_TYPE
-                )
-                _LOGGER.debug(
-                    "Cached operating mode for %s: %s", self.name, self._op_mode_cache
-                )
-        except (ValueError, TypeError, RuntimeError, ConnectionError, OSError) as err:
+            self._cooling_switch_on = THZValueCodec.decode_switch(value_bytes)
+        except ValueError as err:
             _LOGGER.warning(
-                "Could not read operating mode for %s: %s", self.name, err
+                "Could not decode cooling switch for %s: %s", self.name, err
             )
+
+    def _apply_op_mode(self, value_bytes: bytes) -> None:
+        """Decode the pOpMode register into the cached preset."""
+        try:
+            self._op_mode_cache = THZValueCodec.decode_select(
+                value_bytes, _OPMODE_DECODE_TYPE
+            )
+        except (ValueError, TypeError) as err:
+            _LOGGER.warning(
+                "Could not decode operating mode for %s: %s", self.name, err
+            )
+
+    async def _async_refresh_parameter(self, entry: WriteParam) -> None:
+        """Read ``entry`` again for all entities showing it."""
+        await async_refresh_parameter(entry, self._coordinators, self._poller)
 
     # ── Device registry ─────────────────────────────────────────────────────
+
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity with the device."""
-        return {"identifiers": {(DOMAIN, self._device_id)}}
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )

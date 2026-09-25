@@ -14,6 +14,7 @@ Key Components:
 The integration reads register mappings from the THZ device, decodes sensor
 values according to their metadata, and exposes them as HA sensor entities.
 """
+
 from __future__ import annotations
 
 import logging
@@ -24,15 +25,17 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.typing import StateType
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+)
 
-from ._typing_compat import get_runtime_data
 from .const import (
     DOMAIN,
     ENTITY_ID_STYLE_DEFAULT,
@@ -41,9 +44,12 @@ from .const import (
     should_hide_entity_by_default,
 )
 from .cop_sensor import async_setup_cop_sensors
-from .fault_sensor import async_setup_fault_sensors
+from .devices import assign_subdevices, thz_device_info
 from .entity_id_style import resolve_suggested_object_id
+from .fault_sensor import async_setup_fault_sensors
+from .log_once import OncePerEpisode
 from .register_maps.register_map_manager import RegisterMapManager
+from .runtime_data import THZConfigEntry
 from .value_codec import decode_raw_value
 from .value_maps import (
     STATE_TRANSLATED_DECODE_TYPES,
@@ -72,6 +78,11 @@ _WIDE_TEMPERATURE_RANGES: dict[str, tuple[float, float]] = {
     "hotgas_temp": (-50.0, 200.0),
 }
 
+# Decode types marking a field that does not exist on this firmware. FHEM's
+# own maps use "n.a." and (once, a typo kept for fidelity) "n.a" for fields
+# whose nibble was repurposed; creating sensors for them only shows raw hex.
+_SKIPPED_DECODE_TYPES = frozenset({"disabled", "n.a.", "n.a"})
+
 # Read-only sensors backed by a DataUpdateCoordinator: no per-entity polling
 # and no service actions, so updates are not limited.
 PARALLEL_UPDATES = 0
@@ -79,7 +90,7 @@ PARALLEL_UPDATES = 0
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up THZ sensor entities from a config entry.
@@ -96,26 +107,25 @@ async def async_setup_entry(
     Returns:
         None
     """
-    entry_data = get_runtime_data(config_entry)
-    register_manager: RegisterMapManager = entry_data["register_manager"]
-    coordinators = entry_data["coordinators"]
-    device_id = entry_data["device_id"]
-    unsupported_blocks: set[str] = entry_data.get("unsupported_blocks", set())
-    entity_id_style = entry_data.get("entity_id_style", ENTITY_ID_STYLE_DEFAULT)
-    entity_visibility = entry_data.get("entity_visibility", ENTITY_VISIBILITY_DEFAULT)
-    entity_id_prefix = entry_data.get("entity_id_prefix")
+    entry_data = config_entry.runtime_data
+    register_manager: RegisterMapManager = entry_data.register_manager
+    coordinators = entry_data.coordinators
+    device_id = entry_data.device_id
+    unsupported_blocks: set[str] = entry_data.unsupported_blocks
+    entity_id_style = entry_data.entity_id_style
+    entity_visibility = entry_data.entity_visibility
+    entity_id_prefix = entry_data.entity_id_prefix
 
     # Create sensors
     sensors = []
     seen_sensor_names = set()  # Track sensor names to avoid duplicates
-    all_registers = register_manager.get_all_registers()
-    for block, entries in all_registers.items():
+    # Unique ids the skipped placeholder fields would have (see below).
+    placeholder_ids: set[str] = set()
+    for block, fields in register_manager.fields().items():
         # Get the coordinator for this block
         coordinator = coordinators.get(block)
         if coordinator is None:
-            _LOGGER.warning(
-                "No coordinator found for block %s, skipping sensors", block
-            )
+            _LOGGER.debug("No coordinator found for block %s, skipping sensors", block)
             continue
 
         if block in unsupported_blocks:
@@ -127,21 +137,21 @@ async def async_setup_entry(
 
         block_hex = block.removeprefix("pxx")  # Remove "pxx" prefix
         block_bytes = bytes.fromhex(block_hex)
-        for entry_tuple in entries:
-            name, offset, length, decode_type, factor = entry_tuple[:5]
-            # 6th element (if present) is a metadata dict with HA entity attributes
-            tuple_meta = entry_tuple[5] if len(entry_tuple) > 5 else {}
-
-            # Skip sensors explicitly disabled in firmware-specific register maps
-            if decode_type == "disabled":
+        for read_field in fields:
+            # Skip fields that are disabled or absent on this firmware
+            if read_field.decode_type in _SKIPPED_DECODE_TYPES:
+                placeholder_ids.add(
+                    sensor_unique_id(
+                        device_id, block_bytes, read_field.byte_offset, read_field.name
+                    )
+                )
                 continue
 
-            # Skip bit-decoded entries: they are handled by the binary_sensor platform
-            if decode_type.startswith("bit") or decode_type.startswith("nbit"):
+            # Bit flags are handled by the binary_sensor platform
+            if read_field.is_bit:
                 continue
 
-            # Strip whitespace and trailing colons from sensor name
-            sensor_name = name.strip().rstrip(':')
+            sensor_name = read_field.name
 
             # Skip duplicate sensor names - only create the first occurrence
             if sensor_name in seen_sensor_names:
@@ -154,38 +164,23 @@ async def async_setup_entry(
 
             seen_sensor_names.add(sensor_name)
 
-            meta = {**tuple_meta}
-
-            # FHEM nibble-offset convention: each register offset is a nibble (4-bit)
-            # position in the raw hex string.  Two consecutive nibble offsets share the
-            # same byte: the EVEN offset is the HIGH nibble (bits 4-7 of the byte) and
-            # the ODD offset is the LOW nibble (bits 0-3).  Python converts these to
-            # byte offsets with `offset // 2`, which maps both nibbles to the same byte.
-            # For single-nibble bit-typed registers at an EVEN offset we must shift the
-            # bit number up by 4 so that bit operations access the correct half of the
-            # byte.
-            effective_decode = decode_type
-            if length == 1 and offset % 2 == 0:
-                if decode_type.startswith("bit") and not decode_type.startswith("nbit"):
-                    bitnum = int(decode_type[3:])
-                    effective_decode = f"bit{bitnum + 4}"
-                elif decode_type.startswith("nbit"):
-                    bitnum = int(decode_type[4:])
-                    effective_decode = f"nbit{bitnum + 4}"
-
+            meta = read_field.meta
             entry = {
                 "name": sensor_name,
-                "offset": offset // 2,  # Register offset in bytes
-                "length": (length + 1)
-                // 2,  # Register length in bytes; +1 to always have >=1 byte
-                "decode": effective_decode,
-                "factor": factor,
+                "offset": read_field.byte_offset,
+                "length": read_field.byte_length,
+                "decode": read_field.decode_type,
+                "factor": read_field.factor,
                 "unit": meta.get("unit"),
                 "device_class": meta.get("device_class"),
                 "state_class": meta.get("state_class"),
                 "icon": meta.get("icon"),
-                "translation_key": meta.get("translation_key"),
+                "translation_key": read_field.translation_key,
             }
+            if read_field.nibble is not None:
+                # Single-nibble value (e.g. Weekday) sharing its byte with the
+                # neighbouring nibble.
+                entry["nibble"] = read_field.nibble
             sensors.append(
                 THZGenericSensor(
                     coordinator,
@@ -197,11 +192,52 @@ async def async_setup_entry(
                     entity_id_prefix=entity_id_prefix,
                 )
             )
-    async_add_entities(sensors, True)
+    assign_subdevices(sensors, config_entry)
+    async_add_entities(sensors)
+    _async_remove_placeholder_sensors(
+        hass,
+        config_entry,
+        placeholder_ids - {sensor.unique_id for sensor in sensors},
+    )
 
     # Set up COP sensors separately
     await async_setup_cop_sensors(hass, config_entry, async_add_entities)
     await async_setup_fault_sensors(hass, config_entry, async_add_entities)
+
+
+def sensor_unique_id(device_id: str, block: bytes, byte_offset: int, name: str) -> str:
+    """Return the unique id of the sensor for a read-map field.
+
+    ``block`` is formatted as its bytes repr (as Python prints the bytes of
+    pxxFB, for example); changing that would change the unique id of every
+    sensor.
+    """
+    name_slug = name.lower().replace(" ", "_")
+    return f"thz_{device_id}_{block!r}_{byte_offset}_{name_slug}"
+
+
+@callback
+def _async_remove_placeholder_sensors(
+    hass: HomeAssistant, config_entry: THZConfigEntry, unique_ids: set[str]
+) -> None:
+    """Remove registry entries of sensors for "n.a." placeholder fields.
+
+    Fields the firmware does not have ("n.a."/"n.a" in the map) get no
+    sensor. Entries that earlier versions registered for them would stay
+    as "no longer provided"; they are removed, for this config entry only.
+    """
+    registry = er.async_get(hass)
+    for unique_id in unique_ids:
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+        if entity_id is None:
+            continue
+        registry_entry = registry.async_get(entity_id)
+        if registry_entry is None or (
+            registry_entry.config_entry_id != config_entry.entry_id
+        ):
+            continue
+        registry.async_remove(entity_id)
+        _LOGGER.info("Removed %s: the firmware has no such value", entity_id)
 
 
 def decode_value(
@@ -238,7 +274,7 @@ def decode_value(
     return decode_raw_value(raw, decode_type, factor)
 
 
-def normalize_entry(entry):
+def normalize_entry(entry: tuple[Any, ...] | dict[str, Any]) -> dict[str, Any]:
     """Normalize a sensor entry to a standard dictionary format.
 
     This function accepts either a tuple or a dictionary representing a
@@ -303,15 +339,19 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         no translation is available.
     """
 
+    # The name is the entity's part only; Home Assistant prefixes the device
+    # name. Every entity has a translation key (checked in tests_ha).
+    _attr_has_entity_name = True
+
     def __init__(
         self,
-        coordinator,
-        entry,
-        block,
-        device_id,
-        entity_id_style=ENTITY_ID_STYLE_DEFAULT,
-        entity_visibility=ENTITY_VISIBILITY_DEFAULT,
-        entity_id_prefix=None,
+        coordinator: DataUpdateCoordinator[Any],
+        entry: tuple[Any, ...] | dict[str, Any],
+        block: bytes,
+        device_id: str,
+        entity_id_style: str = ENTITY_ID_STYLE_DEFAULT,
+        entity_visibility: str = ENTITY_VISIBILITY_DEFAULT,
+        entity_id_prefix: str | None = None,
     ) -> None:
         """Initialize a sensor instance with the provided configuration.
 
@@ -342,6 +382,7 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         self._unit = e.get("unit")
         self._device_class = e.get("device_class")
         self._state_class = e.get("state_class")
+        self._nibble = e.get("nibble")
         self._device_id = device_id
         self._implausible_logged = False
         self._raw_hex: str | None = None
@@ -360,13 +401,13 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
 
         # Store the name for later use in unique_id and visibility checks
         self._entity_name = e["name"]
+        self._read_problem = OncePerEpisode(_LOGGER)
 
         # Handle translation: don't set _attr_name when translation_key exists
         # Setting _attr_name blocks HA's translation lookup
         translation_key = e.get("translation_key")
         if translation_key is not None:
             self._attr_translation_key = translation_key
-            self._attr_has_entity_name = True
             # Icon comes from icons.json (icon translations) instead of a
             # hardcoded value, per HA's icon-translations quality-scale rule.
             self._icon = None
@@ -376,11 +417,11 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             self._icon = e.get("icon")
 
         # Set default visibility based on entity naming conventions
-        # Uses HA's standard _attr_ pattern – no explicit @property override.
+        # Uses HA's standard _attr_ pattern - no explicit @property override.
         # See base_entity.py for rationale on avoiding @property overrides
         # for entity_registry_enabled_default.
-        self._attr_entity_registry_enabled_default = (
-            not should_hide_entity(self._entity_name, entity_visibility)
+        self._attr_entity_registry_enabled_default = not should_hide_entity(
+            self._entity_name, entity_visibility
         )
 
         # Entity-ID naming style: independent of translation_key/unique_id.
@@ -417,7 +458,8 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             payload = self.coordinator.data
             # Validate payload length before slicing
             if len(payload) < self._offset + self._length:
-                _LOGGER.warning(
+                self._read_problem.log(
+                    logging.WARNING,
                     "Payload too short for sensor %s: "
                     "expected at least %d bytes, got %d",
                     self._entity_name,
@@ -426,7 +468,12 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
                 )
                 return None
             raw_bytes = payload[self._offset : self._offset + self._length]
+            if self._nibble == "high":
+                raw_bytes = bytes([raw_bytes[0] >> 4])
+            elif self._nibble == "low":
+                raw_bytes = bytes([raw_bytes[0] & 0x0F])
             value = decode_value(raw_bytes, self._decode_type, self._factor)
+            self._read_problem.resolved()
             if self._translated_states:
                 self._raw_hex = raw_bytes.hex()
                 return to_state(self._decode_type, value)
@@ -434,8 +481,12 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
                 return self._translate_fault_list(value)
             return self._discard_implausible(value, raw_bytes)
         except (ValueError, IndexError, TypeError) as err:
-            _LOGGER.error(
-                "Error decoding sensor %s: %s", self._entity_name, err, exc_info=True
+            self._read_problem.log(
+                logging.ERROR,
+                "Error decoding sensor %s: %s",
+                self._entity_name,
+                err,
+                exc_info=True,
             )
             return None
 
@@ -449,7 +500,7 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             self.hass, self.hass.config.language, "entity", [DOMAIN]
         )
         self._fault_texts = {
-            key[len(prefix):]: text
+            key[len(prefix) :]: text
             for key, text in translations.items()
             if key.startswith(prefix)
         }
@@ -459,8 +510,7 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         if not self._fault_texts:
             return value
         return ", ".join(
-            self._fault_texts.get(state_slug(name), name)
-            for name in value.split(", ")
+            self._fault_texts.get(state_slug(name), name) for name in value.split(", ")
         )
 
     def _discard_implausible(
@@ -472,10 +522,7 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         once per episode (until a plausible value is read again) so a
         permanently faulty sensor does not flood the log on every poll.
         """
-        if (
-            self._device_class != "temperature"
-            or isinstance(value, (bool, str))
-        ):
+        if self._device_class != "temperature" or isinstance(value, (bool, str)):
             return value
         key = getattr(self, "_attr_translation_key", None)
         low, high = (
@@ -491,7 +538,11 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             _LOGGER.warning(
                 "Sensor %s read an implausible value %s (outside %s..%s) from "
                 "raw bytes %s; discarding it as a corrupted response",
-                self._entity_name, value, low, high, raw_bytes.hex(),
+                self._entity_name,
+                value,
+                low,
+                high,
+                raw_bytes.hex(),
             )
         return None
 
@@ -541,9 +592,9 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         Returns:
             A string representing the unique ID of the sensor.
         """
-        name_slug = self._entity_name.lower().replace(" ", "_")
-        return f"thz_{self._block}_{self._offset}_{name_slug}"
-
+        return sensor_unique_id(
+            self._device_id, self._block, self._offset, self._entity_name
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -565,9 +616,18 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             attributes["register_raw"] = self._raw_hex
         return attributes
 
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity with the device."""
-        return {
-            "identifiers": {(DOMAIN, self._device_id)},
-        }
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )

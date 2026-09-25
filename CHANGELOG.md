@@ -6,7 +6,286 @@ All notable changes to the THZ integration are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- **Strict typing:** mypy checks the whole integration in strict mode.
+- **Documentation:** use cases and example automations
+  (`docs/automations.md`: fault notification, filter reminder, hot water
+  from PV surplus, ventilation boost, weekly backup), and README sections on
+  how data is updated and on known limitations.
+- **Event entities for a new fault and a filter change.** "Fault" fires
+  `fault` for every record that appears in the fault memory, with its code,
+  name, time and date; "Filter change" fires `filter_both`, `filter_up` or
+  `filter_down` when the heat pump starts asking for that filter change.
+  Both read data that is polled anyway.
+- **Repair issue for a drifted device clock.** Without automatic clock
+  sync, a heat pump clock that is off by more than a minute raises a repair
+  issue instead of a daily persistent notification. Its fix sets the clock
+  to Home Assistant's time and can turn on automatic sync; the issue goes
+  away by itself once the clock is right again.
+
+### Breaking changes
+
+- **Hot water is a `water_heater` entity** instead of a climate entity.
+  The old `climate` hot water entity is removed from the entity registry on
+  update; automations and dashboards that used it need the new
+  `water_heater` entity. Its state is `performance` (day setpoint),
+  `eco` (setback, night setpoint) or `off` (standby); setting a temperature
+  writes the setpoint of the current state (`p04` or `p05`), or the
+  manual setpoint (`p11`) when that is the one in effect.
+- **Ventilation is a `fan` entity** and the heating
+  circuit climate entity no longer has a fan mode, which wrote the day
+  stage of the program (`p07FanStageDay`). The fan starts *unscheduled
+  ventilation* (`p99startUnschedVent`): a speed starts it at stage 1-3,
+  off at stage 0, for the time set in `p43`-`p46`. It shows the stage the
+  ventilation runs at, from the supply airflow (`pxxE8`) or else from the
+  fan time program. On 2.x firmware the fan only shows the stage (set at
+  the device, or of the fan program state).
+
+### Changed
+
+- **Faster start: every block is read once.** Adding the sensors made each
+  block be read a second time right after its first read; that second read
+  per block is gone.
+- **Changing single bytes of a 2.x block parameter is one block write**
+  instead of one per byte, and an index outside the parameter is refused
+  instead of writing into its neighbour.
+- **A garbled answer is asked for once more.** A read whose answer fails
+  its checksum or reports a timing issue is repeated once before it counts
+  as failed; the single bad answer is logged at debug level instead of as
+  an error.
+- **Errors that are not device errors are no longer swallowed** by the raw
+  register services, the backup and the clock check; they show up in the
+  log with a traceback instead of being hidden (the clock check logged them
+  only at debug level).
+- **Much quieter log.** A normal start logs one line instead of about 40.
+  A lost connection is logged once as a warning and once as info when it
+  is back, instead of per request and per block. Problems that recur on
+  every poll (short or undecodable sensor data, unknown select values, a
+  drifted clock) are logged once. Details moved to the debug level; see
+  "Logging" in the README.
+- **A setting that reads again is logged.** When a single setting failed to
+  read while the heat pump answered (logged as a warning), its next
+  successful read is logged at info.
+- **The old `log_level` setting is removed.** Entries from old versions
+  fixed the integration's log level with it, overriding Home Assistant's
+  `logger:` configuration; they are migrated to version 1.3 without it.
+
+- **Error messages are translated.** Errors from the services, the button
+  and the setup ("will retry") come from the integration's translations
+  (English and German) instead of fixed English text.
+
+- **Settings are polled by one poller per heat pump** (#185): number,
+  select, switch and time entities no longer run a timer each. The poller
+  reads every register once per `write_interval`, one after the other; a
+  register shown by several entities (a schedule's start and end) is read
+  once, and disabled entities are not read at all. At startup the entities
+  are added first and read in one batch right after, instead of each one
+  reading the device before it is added. When the heat pump stops
+  answering, a round ends after a few failed reads and the entities become
+  unavailable, instead of every entity waiting for its own timeout. 2.x
+  switches, selects and times inside a polled block now take their value
+  from the block, like 2.x numbers already did.
+
+- **The connection runs on asyncio** (#185): serial port and ser2net TCP
+  no longer use a worker thread per request. The serial port is opened with
+  `pyserial-asyncio-fast`, a new requirement that Home Assistant installs
+  automatically. A request that exceeds its timeout is cancelled cleanly
+  instead of being left running in the background.
+
+- **A write the heat pump rejects is reported as an error.** The answer to a
+  SET is now read and checked like FHEM does: only an acknowledgement
+  (`01 80`) counts as success; NAK and the device's error answers (timing,
+  CRC error, unknown command, unknown register) fail the write with a
+  message instead of passing silently.
+
+- **Services are registered when Home Assistant starts** instead of with
+  the first config entry, and they stay registered after the last entry is
+  removed. A call without a loaded THZ entry now fails with a validation
+  error ("No THZ device is loaded").
+- **Reconfigure keeps the entry's unique id current** (#179): changing the
+  host or serial device updates it, and a host or device that another THZ
+  entry already uses is refused.
+
+### Added
+
+- **Party end time** (4.x/5.x, #185): the party register holds the start
+  and the end of the party; besides the start (now named *Party Start*) a
+  new *Party End* time entity shows and sets the end. Setting 00:00 as the
+  end means 24:00, as for the schedules. Writes match FHEM's
+  `set party-time HH:MM--HH:MM` byte for byte.
+
+- **Optional sub-devices** (#186): a new setting, *Split into sub-devices*,
+  groups the entities into sub-devices linked to the heat pump:
+  - heating circuit 1,
+  - heating circuit 2,
+  - hot water,
+  - ventilation,
+  - compressor,
+  - solar,
+  - cooling.
+
+  New setups have it on. Existing setups keep the single device until it is
+  switched on via Configure. Entity IDs stay the same, but displayed names
+  change, and automations that pick a device must be updated.
+
 ### Bug Fixes
+
+- **The climate entity fell back to HEAT right after selecting COOL.** Its
+  mode followed the "cooling active" status bit, which is only set once the
+  heat pump actually cools, so a temperature set in the meantime went to the
+  heating setpoint. The mode now follows the cooling switch; whether the
+  pump cools right now is the HVAC action.
+- **A 2.x parameter without a known block position is no longer created.**
+  It would have been written with a plain SET to its block register,
+  overwriting the block's first bytes. No current register map is affected.
+- **The fan stayed unavailable after one failed read.** A read error while
+  switching the fan or on `update_entity` marked it unavailable, and new
+  polled data did not make it available again. The fan now follows the
+  blocks its stage is computed from, and no longer shows a stage from a
+  block whose last refresh failed.
+- **The configured area could create a duplicate area.** The heat pump and
+  its sub-devices were suggested the area's id instead of its name, so an
+  area like "Living Room" was not matched and a new area "living_room" was
+  created.
+- **Setup showed English labels and a wrong default port.** The connection
+  type choice is now translated, the area in Reconfigure is picked with the
+  Home Assistant area selector and can be cleared, and the network step
+  names the actual default port 2323.
+- **A clock correction counted as done even when it did not stick.**
+  Automatic clock sync and the repair's fix removed the clock issue although
+  the heat pump read a different time back. Automatic sync now keeps the
+  issue, and the repair shows an error and can be tried again. A clock that
+  moved on by a minute during the correction, or rolled over to the next
+  hour while it was read back, still counts as set. A restore reports a
+  clock the read-back does not confirm as failed.
+- **Heating circuit 2 entities added later stayed disabled** although
+  *Enable heating circuit 2* was on, e.g. after selecting the HC2 block
+  under Reconfigure. Entities created by a setup now always get the
+  visibility settings.
+- **Blocks the firmware lacks still got some entities.** Sensors skipped
+  such blocks, but binary sensors, the hot water heater, the heating circuit
+  climate, the fault sensors and events, and the current COP were created
+  for them and stayed unknown or unavailable for good. They are no longer
+  created.
+- **The reset buttons sent a different telegram than FHEM.** "Reset last
+  10 errors" (technician firmware) and "Reset errors" (2.14) sent a single
+  zero byte; FHEM, which is known to work on the heat pumps, sends `D1 00 00`
+  and `F8 00 00 00`. The buttons now send FHEM's telegrams byte for byte.
+- **Daily and lifetime COP followed an unrelated block.** They updated,
+  and became unavailable, with whatever block came first in the list, not
+  with the energy blocks they are computed from. They now update when any
+  of their energy blocks is read, and are unavailable only when one of them
+  failed.
+- **A block deselected once could not be selected again.** Reconfigure
+  only offered the blocks being polled, so a block unticked there (or at
+  setup) needed the integration to be removed and added again. Reconfigure
+  now offers every block of the firmware; unpolled ones start unticked with
+  the default interval.
+- **Changing the write interval under Reconfigure had no effect.** The
+  form's `write_interval` field was taken for a write group, so the new
+  interval was never saved. It is now.
+- **Parameter backups lost the party end.** The party register holds the
+  party start and end, but a backup saved only the start. Backups now also
+  save the end (as `end` next to the start's `value`), and a restore writes
+  both; older backups still restore the start.
+- **A backup was lost when the clock correction failed.** A backup also
+  corrects a heat pump clock that is more than an hour off; if that write
+  failed, the parameters already read were thrown away. The backup is now
+  saved and reports `clock_corrected: false`.
+- **`thz.watch_raw_registers_changes` could freeze Home Assistant.** With
+  no readable register (or the heat pump offline) and an interval of 0 it
+  looped without pausing for the whole duration. It now returns at once
+  when there is nothing to watch and always pauses between rounds.
+- **A short error answer to a read was taken for no answer.** A read only
+  counted an answer of at least eight bytes as complete, so the heat pump's
+  short "unknown register" or "command not known" answer ran into the
+  timeout: the block was reported as unreachable (and could make setup
+  retry) instead of unsupported. Like FHEM, an answer is now complete at its
+  terminator, and its header is checked before its length.
+- **2.x settings could stay unavailable for good** when their block failed
+  to read at startup and later turned out to be one the firmware does not
+  have. They now fall back to being read on their own.
+- **A setup that failed late kept the connection open.** When setting up
+  the platforms failed after the heat pump was connected, the serial port
+  or ser2net connection and the clock check stayed active; ser2net often
+  allows one client only, so the retry could not connect. Both now stop
+  however setup ends.
+- **A backup from another firmware was restored without a question.**
+  Parameters are matched by name, and the same name can have another range
+  or meaning on another firmware. `thz.restore_parameters` now refuses such
+  a backup unless `allow_other_firmware` is set; a dry run shows it
+  (`firmware_matches`, `backup_firmware`).
+- **Writing a time could overwrite the time next to it.** Schedule start
+  and end times and the party start and end share a register; a write read
+  it and wrote it back in two separate steps, and an empty answer made it
+  write zeros into the other time. The read and the write now happen in one
+  step, a short answer writes nothing, and schedules are written as start
+  and end, like FHEM does. Restoring a backup keeps the other time of the
+  party register, too.
+- **A heating circuit in standby reported the mode `off`,** which it does
+  not offer (only heat and cool). It now stays `heat` and shows the
+  standby as the action `off`.
+- **Connecting at startup had no time limit.** Reading the firmware and
+  probing for cooling now run under the device lock with a 30 second
+  limit, like every other device call, so a line that hangs cannot stall
+  setup.
+- **Adding a heat pump that is already set up opened its port first.**
+  The flow connected and read the firmware before it noticed the
+  duplicate; on a serial port that talked next to the running
+  integration. It now refuses the duplicate before connecting.
+- **The climate preset and cooling setpoint went stale.** They were read
+  once at startup, so a mode changed at the heat pump, through the
+  operating-mode select or through the other heating circuit did not show
+  until Home Assistant restarted. Both are now polled with the other
+  settings and read again right after any entity writes them.
+- **A failed write looked like a success.** Setting a number, select,
+  switch, time, climate, hot water or fan entity while the heat pump did not
+  answer only logged an error; the action succeeded and the frontend showed
+  the new value. The action now fails with an error message, and the entity
+  keeps its value.
+- **A second heat pump got almost no entities.** Sensors, binary sensors,
+  numbers, selects, switches, buttons and schedule times had unique IDs made
+  of the register alone, so Home Assistant dropped the second heat pump's
+  entities as duplicates. Every unique ID now contains the heat pump's
+  identifier; existing entities are migrated on update and keep their
+  entity IDs and history.
+- **The party-time sensor showed a meaningless number of minutes** (4.x/5.x,
+  #185): the register holds the party start and end as quarter hours, and
+  the sensor now shows them as FHEM does, e.g. `07:00--22:30`. It is no
+  longer a duration in minutes, so its unit and long-term statistics go
+  away. (The block is off by default; the *Party Start* and *Party End*
+  time entities show and set the same values.)
+
+- **Heating curve gradients are read unsigned, as FHEM does** (#185): the
+  `6gradient` parameters (p13/p16 gradient HC1/HC2) were decoded as signed
+  values, so a raw value from 0x8000 up showed as negative. Real gradients
+  stay far below that; the change makes the reading match FHEM's.
+
+- **Leftover placeholder sensors on 2.06/2.14 are removed** (#176, #185):
+  sensors such as *Dew Point*, *P_Nd*/*P_Hd* and *actualPower_\** that
+  earlier versions created for fields the firmware does not have stayed in
+  the entity registry as "no longer provided". They are now removed when
+  the integration starts.
+
+- **The diverter valve check used polled data** (#185): `thz.set_diverter_valve`
+  decided from the `diverterValve` bit of the last `pxxF2` poll, which can be
+  one poll interval old. The block is now read right before the check, and
+  the move is refused if that read fails.
+
+- **Changing the host or serial device kept the entities but not the
+  device** (#185): the heat pump's device registry identifier was derived
+  from the connection on every start, so after a Reconfigure to a new host
+  a second device appeared, and the climate, COP and fault entities (whose
+  unique ids contain it) were created anew without their history. The
+  identifier is now stored in the entry when it is created; existing
+  entries keep the one they are registered under (entry migration to 1.2).
+
+- **Three entities had no name of their own**: the pump settings of the
+  technician maps (`zPumpHC`, `zPumpDHW`, numbers) and the 2.14 error reset
+  (`ResetErrors`, a button) had their translations only under `select`, so
+  Home Assistant showed them as "Heating Circuit 1 Number", "Hot Water
+  Number" or just the device name. Existing entity IDs stay as they are.
 
 - **Sensors and selects showed English protocol names instead of translated
   values** (e.g. *Wochentag* reading `Monday`): the weekday, season mode,

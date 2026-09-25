@@ -1,30 +1,40 @@
 """Time entity for THZ devices."""
+
 from __future__ import annotations
 
-import logging
 from datetime import time
+import logging
 
 from homeassistant.components.time import TimeEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from ._typing_compat import get_runtime_data
-from .base_entity import THZBaseEntity
+from .base_entity import THZBaseEntity, THZParameterEntity
 from .const import (
     TIME_VALUE_UNSET,
-    WRITE_REGISTER_OFFSET,
-    WRITE_REGISTER_LENGTH,
 )
+from .devices import assign_subdevices
 from .entity_translations import get_translation_key
+from .parameter_io import (
+    async_update_parameter,
+    async_write_parameter,
+)
+from .parameter_poller import ReadKey
+from .register_maps.model import WriteParam
 from .register_maps.register_map_manager import RegisterMapManagerWrite
+from .runtime_data import THZConfigEntry
 from .thz_device import THZDevice
+from .write_errors import raise_write_errors
 
 _LOGGER = logging.getLogger(__name__)
 
-# Each entity polls and writes to the device directly (no coordinator);
-# limit to one in-flight update/service call at a time.
+# A schedule register's start and end bytes and the two after them.
+SCHEDULE_OFFSET = 4
+SCHEDULE_LENGTH = 4
+
+# Values come from the parameter poller or a block coordinator; writes go
+# to the device directly, one at a time.
 PARALLEL_UPDATES = 1
 
 
@@ -78,7 +88,7 @@ def quarters_to_time(num: int) -> time | None:
     ----------
     num : int
         Number of 15-minute intervals (quarters) since midnight. The expected range is
-        0–95 (0 => 00:00, 95 => 23:45). The special value 96 represents 24:00
+        0-95 (0 => 00:00, 95 => 23:45). The special value 96 represents 24:00
         (end-of-day) and is returned as time(0, 0). A special sentinel value 0x80
         indicates "no time" and causes the function to return None.
 
@@ -90,7 +100,7 @@ def quarters_to_time(num: int) -> time | None:
 
     Notes:
     -----
-    - The function validates the 0–95 range (plus 96 for end-of-day) and logs a
+    - The function validates the 0-95 range (plus 96 for end-of-day) and logs a
       warning for other out-of-range values.
     - Invalid values outside 0-96 are clamped to the valid range (0-95) to prevent
       crashes.
@@ -122,7 +132,7 @@ def quarters_to_time(num: int) -> time | None:
             "Invalid quarters value %s "
             "(expected 0-95 or 96 for end-of-day). Value will be clamped. "
             "This may indicate a byte order issue in reading the time value.",
-            num
+            num,
         )
         num = max(0, min(95, num))
 
@@ -132,20 +142,32 @@ def quarters_to_time(num: int) -> time | None:
     return time(hour, quarters * 15)
 
 
+def time_byte_index(decode_type: str | None) -> int:
+    """Return which of a time register's two data bytes holds the time.
+
+    FHEM's parsing rules put the holiday times ("9holy") and the party start
+    ("8party") in the second data byte (nibble offset 10); every other
+    single time register uses the first one.
+    """
+    return 1 if decode_type in ("9holy", "8party") else 0
+
+
+# Registers holding two times: the party start (second data byte) and end
+# (first data byte), FHEM's "8party" parsing rule.
+TWO_TIME_DECODE_TYPES = ("8party",)
 
 
 def _create_time_entities(
-    name,
-    entry,
-    device,
-    device_id,
-    write_interval,
-    entity_id_style="default",
-    entity_visibility="default",
-    entity_id_prefix=None,
-):
+    name: str,
+    entry: WriteParam,
+    device: THZDevice,
+    device_id: str,
+    entity_id_style: str = "default",
+    entity_visibility: str = "default",
+    entity_id_prefix: str | None = None,
+) -> list[THZTime | THZScheduleTime]:
     """Factory function to create time entities, handling schedule types specially."""
-    if entry["type"] == "schedule":
+    if entry.type == "schedule":
         # Create both start and end time entities for schedule type
         # Pass the base name to both so they can look up the base translation key
         return [
@@ -156,7 +178,6 @@ def _create_time_entities(
                 device=device,
                 device_id=device_id,
                 time_type="start",
-                scan_interval=write_interval,
                 entity_id_style=entity_id_style,
                 entity_visibility=entity_visibility,
                 entity_id_prefix=entity_id_prefix,
@@ -168,70 +189,79 @@ def _create_time_entities(
                 device=device,
                 device_id=device_id,
                 time_type="end",
-                scan_interval=write_interval,
                 entity_id_style=entity_id_style,
                 entity_visibility=entity_visibility,
                 entity_id_prefix=entity_id_prefix,
             ),
         ]
-    else:
-        # Regular time entity
+
+    def time_entity(
+        entity_name: str, base_name: str | None = None, end: bool = False
+    ) -> THZTime:
         return THZTime(
-            name=name,
+            name=entity_name,
+            base_name=base_name,
+            end=end,
             entry=entry,
             device=device,
             device_id=device_id,
-            scan_interval=write_interval,
             entity_id_style=entity_id_style,
             entity_visibility=entity_visibility,
             entity_id_prefix=entity_id_prefix,
         )
 
+    if entry.decode_type in TWO_TIME_DECODE_TYPES:
+        # The start keeps the parameter's own name (and unique id); the end
+        # is a second entity on the other byte of the register.
+        return [time_entity(name), time_entity(f"{name} End", name, end=True)]
+    return [time_entity(name)]
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up THZ Time entities from a config entry."""
     # Use platform setup for both "time" and "schedule" types
-    entry_data = get_runtime_data(config_entry)
-    write_manager: RegisterMapManagerWrite = entry_data["write_manager"]
-    device: THZDevice = entry_data["device"]
-    device_id = entry_data["device_id"]
-    entity_id_style = entry_data.get("entity_id_style", "default")
-    entity_visibility = entry_data.get("entity_visibility", "default")
-    entity_id_prefix = entry_data.get("entity_id_prefix")
+    entry_data = config_entry.runtime_data
+    write_manager: RegisterMapManagerWrite = entry_data.write_manager
+    device: THZDevice = entry_data.device
+    device_id = entry_data.device_id
+    entity_id_style = entry_data.entity_id_style
+    entity_visibility = entry_data.entity_visibility
+    entity_id_prefix = entry_data.entity_id_prefix
 
-    from .const import DEFAULT_UPDATE_INTERVAL
-    write_interval = config_entry.data.get("write_interval", DEFAULT_UPDATE_INTERVAL)
+    params = write_manager.params()
+    _LOGGER.debug("Loading time platform with %d registers", len(params))
 
-    write_registers = write_manager.get_all_registers()
-    _LOGGER.debug("Loading time platform with %d registers", len(write_registers))
-
-    entities = []
-    for name, entry in write_registers.items():
-        if entry["type"] in ("time", "schedule"):
+    entities: list[THZTime | THZScheduleTime] = []
+    for name, entry in params.items():
+        if entry.type in ("time", "schedule"):
             _LOGGER.debug(
                 "Creating time entities for %s (type: %s) with command %s",
-                name, entry["type"], entry["command"]
+                name,
+                entry.type,
+                entry.command,
             )
             new_entities = _create_time_entities(
                 name,
                 entry,
                 device,
                 device_id,
-                write_interval,
                 entity_id_style,
                 entity_visibility,
                 entity_id_prefix,
             )
-            entities.extend(
-                new_entities if isinstance(new_entities, list) else [new_entities]
-            )
+            entities.extend(new_entities)
+    for entity in entities:
+        entity._coordinators = entry_data.coordinators
+        entity._poller = entry_data.poller
 
-    _LOGGER.info("Created %d time entities", len(entities))
-    async_add_entities(entities, True)
+    _LOGGER.debug("Created %d time entities", len(entities))
+    assign_subdevices(entities, config_entry)
+    # Values arrive from the poller; see parameter_poller.py.
+    async_add_entities(entities)
 
     # Home Assistant's built-in time.set_value service cannot represent "no
     # time" -- its schema requires a real datetime.time -- so there is no
@@ -246,70 +276,73 @@ async def async_setup_entry(
     )
 
 
-
-
-class THZTime(THZBaseEntity, TimeEntity):
+class THZTime(THZParameterEntity, TimeEntity):
     """Time entity for THZ devices."""
 
     def __init__(
         self,
         name: str,
-        entry: dict,
+        entry: WriteParam,
         device: THZDevice,
         device_id: str,
-        scan_interval: int | None = None,
         entity_id_style: str = "default",
         entity_visibility: str = "default",
         entity_id_prefix: str | None = None,
+        base_name: str | None = None,
+        end: bool = False,
     ) -> None:
         """Initialize a THZ time entity.
 
         Args:
             name: The name of the time entity.
-            entry: The register entry dict containing configuration.
+            entry: The write-map parameter.
             device: THZ device instance.
             device_id: The device identifier for linking to device.
-            scan_interval: The scan interval in seconds for polling updates.
             entity_id_style: "default" or "fhem" (see base_entity.py).
             entity_visibility: "default"/"extended"/"all" (see base_entity.py).
             entity_id_prefix: Optional device alias prefix for "fhem"-style
                 entity_ids (see base_entity.py).
+            base_name: The parameter's name when ``name`` is derived from it
+                (the end of a two-time register); used for the translation.
+            end: This entity is the end time of a two-time register
+                (TWO_TIME_DECODE_TYPES): first data byte, and 00:00 is
+                written as 24:00 like a schedule's end.
         """
+        translation_key = get_translation_key(base_name or name)
+        if end and translation_key:
+            translation_key = f"{translation_key}_end"
         # Initialize base class with common properties
         super().__init__(
             name=name,
-            command=entry["command"],
+            command=entry.command,
             device=device,
             device_id=device_id,
-            icon=entry.get("icon", "mdi:clock"),
-            scan_interval=scan_interval,
-            translation_key=get_translation_key(name),
+            icon=entry.icon,
+            translation_key=translation_key,
             entity_id_style=entity_id_style,
             entity_visibility=entity_visibility,
             entity_id_prefix=entity_id_prefix,
             domain="time",
         )
 
-        # Explicitly enable has_entity_name for time entities
-        self._attr_has_entity_name = True
-
         self._attr_native_value = None
+        self._entry = entry
+        self._end = end
+        self._byte_index = 0 if end else time_byte_index(entry.decode_type)
+        # The other byte holds a time of its own; keep it when writing.
+        self._keep_other_byte = entry.decode_type in TWO_TIME_DECODE_TYPES
 
     @property
-    def native_value(self):
+    def native_value(self) -> time | None:
         """Return the native value of the time."""
         return self._attr_native_value
 
-    async def async_update(self):
-        """Fetch new state data for the time."""
-        # Time values are stored as single bytes (0-95 quarters)
-        value_bytes = await self._async_read_register(
-            WRITE_REGISTER_OFFSET, WRITE_REGISTER_LENGTH
-        )
-        if value_bytes is None:
+    def _apply_value(self, value_bytes: bytes) -> None:
+        """Decode the time from its byte of the register."""
+        if len(value_bytes) <= self._byte_index:
+            _LOGGER.warning("Too little data for time %s: %s", self.name, value_bytes)
             return
-
-        num = value_bytes[0]
+        num = value_bytes[self._byte_index]
         self._attr_native_value = quarters_to_time(num)
         _LOGGER.debug(
             "Updated time %s: %s quarters -> %s",
@@ -328,41 +361,40 @@ class THZTime(THZBaseEntity, TimeEntity):
 
         Note: ``TimeEntity``'s override point is ``async_set_value``
         (unlike ``NumberEntity``/``SelectEntity``, which use
-        ``async_set_native_value``/``async_select_option``). A previous
-        version of this method was named ``async_set_native_value``, which
-        is not a method ``TimeEntity`` calls at all -- every write silently
-        fell through to the base class's own unimplemented ``set_value``
-        and raised ``NotImplementedError`` before ever reaching the device.
+        ``async_set_native_value``/``async_select_option``); ``TimeEntity``
+        never calls a method of another name.
         """
         t_value = value
 
-        num = time_to_quarters(t_value)
+        num = time_to_quarters(t_value, is_end_time=self._end)
         _LOGGER.debug("Setting time %s to %s (%s quarters)", self.name, t_value, num)
 
-        # Write as 2 bytes to match the protocol's read format (offset=4, length=2)
-        # even though only the first byte contains the meaningful time value
-        # (0-95 quarters).
-        # Second byte is set to 0 as it appears to be unused by the device.
-        num_bytes = bytes([num, 0])
-
-        try:
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(self._command),
-                num_bytes,
-            )
-        except (ConnectionError, RuntimeError, OSError) as err:
-            _LOGGER.error("Error writing time %s: %s", self.name, err, exc_info=True)
-            return
+        with raise_write_errors(self.name):
+            await self._async_write_quarters(num)
 
         # Reflect what was actually written (quantized to a 15-minute
         # "quarter"), not the raw value passed in -- the device can only
         # store 15-minute increments, so e.g. 14:37 is stored as 14:30.
         # Round-tripping through quarters_to_time() keeps this in sync with
-        # what the next poll's async_update() would read back anyway.
+        # what the next poll would read back anyway.
         self._attr_native_value = quarters_to_time(num)
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()
+
+    async def _async_write_quarters(self, num: int) -> None:
+        """Write ``num`` into this entity's byte of the 2-byte register.
+
+        Registers whose time lives in the second byte (see time_byte_index)
+        and the two-time registers keep the other byte as read from the
+        device, e.g. the party end next to the party start; the others are
+        written as ``[num, 0]``.
+        """
+        if self._byte_index == 0 and not self._keep_other_byte:
+            await async_write_parameter(self._device, self._entry, bytes([num, 0]))
+        else:
+            await async_update_parameter(
+                self._device, self._entry, {self._byte_index: num}
+            )
 
     async def async_clear_value(self) -> None:
         """Clear this time back to the device's own "unset" state.
@@ -374,19 +406,14 @@ class THZTime(THZBaseEntity, TimeEntity):
         """
         _LOGGER.debug("Clearing time %s to unset", self.name)
 
-        # Same 2-byte payload shape as async_set_value, with the sentinel
-        # value in place of a real quarters count.
-        num_bytes = bytes([TIME_VALUE_UNSET, 0])
-
-        async with self._device.lock:
-            await self.hass.async_add_executor_job(
-                self._device.write_value, bytes.fromhex(self._command), num_bytes
-            )
+        # Same payload shape as async_set_value, with the sentinel value in
+        # place of a real quarters count.
+        with raise_write_errors(self.name):
+            await self._async_write_quarters(TIME_VALUE_UNSET)
 
         self._attr_native_value = None
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms
-
-
+        await self._async_after_write()
 
 
 class THZScheduleTime(THZBaseEntity, TimeEntity):
@@ -396,11 +423,10 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
         self,
         name: str,
         base_name: str,
-        entry: dict,
+        entry: WriteParam,
         device: THZDevice,
         device_id: str,
         time_type: str,
-        scan_interval: int | None = None,
         entity_id_style: str = "default",
         entity_visibility: str = "default",
         entity_id_prefix: str | None = None,
@@ -413,11 +439,10 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
                 (e.g., "programHC1_Mo_0").
                 This is used to construct the translation key as
                 base_translation_key + "_start" or "_end".
-            entry: The register entry dict containing configuration.
+            entry: The write-map parameter.
             device: THZ device instance.
             device_id: The device identifier for linking to device.
             time_type: Either "start" or "end".
-            scan_interval: The scan interval in seconds for polling updates.
             entity_id_style: "default" or "fhem" (see base_entity.py). Applied
                 using the full ``name`` (already including the " Start"/" End"
                 suffix), so the FHEM-style entity_id naturally ends in
@@ -441,11 +466,10 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
         # Initialize base class with common properties
         super().__init__(
             name=name,
-            command=entry["command"],
+            command=entry.command,
             device=device,
             device_id=device_id,
-            icon=entry.get("icon", "mdi:calendar-clock"),
-            scan_interval=scan_interval,
+            icon=entry.icon,
             translation_key=translation_key,
             entity_id_style=entity_id_style,
             entity_visibility=entity_visibility,
@@ -453,36 +477,35 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
             domain="time",
         )
 
-        # Explicitly enable has_entity_name for time entities
-        self._attr_has_entity_name = True
-
+        self._entry = entry
         self._time_type = time_type
         self._attr_native_value = None
 
         # Override unique_id to include time_type
         normalized_name = name.lower().replace(" ", "_")
         self._attr_unique_id = (
-            f"thz_schedule_time_{self._command.lower()}_{normalized_name}_{time_type}"
+            f"thz_{device_id}_schedule_time_{self._command.lower()}_"
+            f"{normalized_name}_{time_type}"
         )
 
     @property
-    def native_value(self):
+    def native_value(self) -> time | None:
         """Return the native value of the time."""
         return self._attr_native_value
 
-    async def async_update(self):
-        """Fetch new state data for the schedule time."""
-        value_bytes = await self._async_read_register(4, 4)
-        if value_bytes is None:
-            return
+    def _poll_key(self) -> ReadKey:
+        """Return the schedule's data bytes; start and end share them.
 
-        # Schedule data format (from FHEM 7prog):
-        # - Bytes 0-3: header/other data
-        # - Byte 4 (offset 8 hex digits): start time (1 byte, 0-95 quarters)
-        # - Byte 5 (offset 10 hex digits): end time (1 byte, 0-95 quarters)
-        # However, read_value returns data starting at offset 4, so:
-        # - value_bytes[0]: start time
-        # - value_bytes[1]: end time
+        The start entity and the end entity share this key, so the poller
+        reads the register once for both. Writes change one of the two bytes
+        (see _async_write_quarters).
+        """
+        return self._command, SCHEDULE_OFFSET, SCHEDULE_LENGTH
+
+    def _apply_value(self, value_bytes: bytes) -> None:
+        """Decode the start (first byte) or end (second byte) time."""
+        # FHEM 7prog: start at nibble offset 8 (byte 4), end at nibble
+        # offset 10 (byte 5); the read starts at byte 4.
         if len(value_bytes) < 2:
             _LOGGER.warning(
                 "No data received for schedule time %s (%s), keeping previous value",
@@ -491,15 +514,15 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
             )
             return
 
-        if self._time_type == "start":
-            num = value_bytes[0]
-        else:  # "end"
-            num = value_bytes[1]
+        num = value_bytes[0] if self._time_type == "start" else value_bytes[1]
 
         self._attr_native_value = quarters_to_time(num)
         _LOGGER.debug(
             "Updated schedule time %s (%s): %s quarters -> %s",
-            self.name, self._time_type, num, self._attr_native_value
+            self.name,
+            self._time_type,
+            num,
+            self._attr_native_value,
         )
 
     async def async_set_value(self, value: time) -> None:
@@ -508,58 +531,40 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
         Home Assistant's ``time.set_value`` service already validates and
         parses its ``time`` field into a ``datetime.time`` object before
         calling this method, so ``value`` arrives ready to use -- no string
-        parsing needed. See ``THZTime.async_set_value`` above for why this
-        method must be named ``async_set_value`` (not
-        ``async_set_native_value``): that's the override point
-        ``TimeEntity`` actually calls, and the previous name was silently
-        never invoked at all, raising ``NotImplementedError`` on every
-        write attempt before ever reaching the device.
+        parsing needed. As in ``THZTime``, ``async_set_value`` is the method
+        ``TimeEntity`` calls.
         """
         t_value = value
 
         new_num = time_to_quarters(t_value, is_end_time=(self._time_type == "end"))
         _LOGGER.debug(
             "Setting schedule time %s (%s) to %s (%s quarters)",
-            self.name, self._time_type, t_value, new_num
+            self.name,
+            self._time_type,
+            t_value,
+            new_num,
         )
 
-        try:
-            # Read the current schedule data (4 bytes total)
-            current_bytes = await self._device.async_execute(
-                self.hass,
-                self._device.read_value,
-                bytes.fromhex(self._command),
-                "get",
-                4,
-                4,
-            )
-
-            # Modify only the relevant byte (start or end time)
-            schedule_bytes = bytearray(current_bytes)
-            if self._time_type == "start":
-                schedule_bytes[0] = new_num
-            else:  # "end"
-                schedule_bytes[1] = new_num
-
-            # Write the modified schedule back
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(self._command),
-                bytes(schedule_bytes),
-            )
-        except (ConnectionError, RuntimeError, OSError) as err:
-            _LOGGER.error(
-                "Error writing schedule time %s (%s): %s",
-                self.name, self._time_type, err, exc_info=True,
-            )
-            return
+        with raise_write_errors(self.name):
+            await self._async_write_quarters(new_num)
 
         # Reflect what was actually written (quantized to a 15-minute
         # "quarter", with the same end-of-day 96 -> 00:00 handling
-        # async_update()'s read path applies), not the raw value passed in.
+        # _apply_value applies), not the raw value passed in.
         self._attr_native_value = quarters_to_time(new_num)
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()
+
+    async def _async_write_quarters(self, num: int) -> None:
+        """Write ``num`` into the start or end byte, keeping the other one.
+
+        The register is read and written back in one device call, so the
+        other time of the pair is kept even if it changes meanwhile. Start
+        and end are written together, as FHEM's "7prog" type does
+        (docs/legacy/00_THZ.pm).
+        """
+        index = 0 if self._time_type == "start" else 1
+        await async_update_parameter(self._device, self._entry, {index: num})
 
     async def async_clear_value(self) -> None:
         """Clear this schedule start/end time to the device's own "unset" state.
@@ -572,25 +577,9 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
             "Clearing schedule time %s (%s) to unset", self.name, self._time_type
         )
 
-        # Read the current schedule data (4 bytes total) so only the
-        # relevant byte (start or end) is touched, same as async_set_value.
-        async with self._device.lock:
-            current_bytes = await self.hass.async_add_executor_job(
-                self._device.read_value, bytes.fromhex(self._command), "get", 4, 4
-            )
-
-        schedule_bytes = bytearray(current_bytes)
-        if self._time_type == "start":
-            schedule_bytes[0] = TIME_VALUE_UNSET
-        else:  # "end"
-            schedule_bytes[1] = TIME_VALUE_UNSET
-
-        async with self._device.lock:
-            await self.hass.async_add_executor_job(
-                self._device.write_value,
-                bytes.fromhex(self._command),
-                bytes(schedule_bytes)
-            )
+        with raise_write_errors(self.name):
+            await self._async_write_quarters(TIME_VALUE_UNSET)
 
         self._attr_native_value = None
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()

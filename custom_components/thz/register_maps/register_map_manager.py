@@ -3,7 +3,7 @@
 from copy import deepcopy
 import logging
 import sys
-from typing import Any
+from typing import Any, cast
 
 from . import (
     readings_map_2xx,  # noqa: F401
@@ -26,10 +26,8 @@ from . import (
     write_map_539,  # noqa: F401
     write_map_X39tech,  # noqa: F401
 )
+from .model import ReadField, WriteParam, normalize_field_name
 
-supported_firmwares = [
-    "206, 214, 419, 439, 509, 539, 709"
-]  # Add other supported firmware versions here
 _LOGGER = logging.getLogger(__name__)
 
 # Cooling-only entries within the 5.39 maps.
@@ -86,16 +84,14 @@ FIRMWARE_MAPS = {
         "write": ["write_map_439_539", "write_map_539"],
         "read": ["readings_map_439", "readings_map_509"],
     },
-    # 709 has no register differences from 509 (readings_map_709 was a
-    # byte-for-byte duplicate of readings_map_509 -- same excluded
-    # compressor/power blocks); consolidated onto the 509 map.
+    # 709 has no register differences from 509 (same excluded
+    # compressor/power blocks), so it uses the 509 map.
     "709": {
         "write": ["write_map_439_539", "write_map_539"],
         "read": ["readings_map_439", "readings_map_509"],
     },
-    # Real 5.39 hardware gets its own explicit entry (previously this was the
-    # only thing behind "default", conflating "genuine 5.39" with "unrecognized
-    # firmware string" below).
+    # Real 5.39 hardware; kept apart from "default", which is for
+    # unrecognised firmware strings.
     "539": {
         "write": ["write_map_439_539", "write_map_539"],
         "read": ["readings_map_439", "readings_map_539"],
@@ -111,6 +107,37 @@ FIRMWARE_MAPS = {
         "read": ["readings_map_439"],
     },
 }
+
+
+def _is_read_field(field: Any) -> bool:
+    """Return True for a read-map field tuple (name, offset, length, decode, factor)."""
+    return isinstance(field, tuple) and len(field) >= 5
+
+
+def _read_fields(block: str, entries: Any) -> list[ReadField]:
+    """Return the fields of a read-map block, skipping anything else."""
+    if not isinstance(entries, list):
+        return []
+    return [ReadField.from_tuple(block, e) for e in entries if _is_read_field(e)]
+
+
+def _apply_block_layout(entry: dict[str, Any], field: ReadField) -> None:
+    """Store a read-map field's position on a 2xx write entry.
+
+    The parameter is then written by block read-modify-write at the field's
+    byte offset, length and (for a flag sharing its byte) bit.
+    """
+    entry["offset"] = field.byte_offset
+    entry["length"] = field.byte_length
+    entry["write_mode"] = "block"
+    # FHEM reads 2xx parameters as "hex" (unsigned) unless the map says
+    # "hex2int", e.g. 240 min in one byte is not -16.
+    entry["signed"] = field.decode_type == "hex2int"
+    if field.bit is not None and not field.decode_type.startswith("nbit"):
+        # Single-bit flag (e.g. progHC1Monday) sharing its byte with others.
+        entry["bit"] = field.bit
+    # step = 1/factor so encode/decode functions scale correctly.
+    entry["step"] = str(1.0 / field.scale)
 
 
 class BaseRegisterMapManager:
@@ -170,12 +197,7 @@ class BaseRegisterMapManager:
     ) -> dict[str, Any]:
         """Load a register map from a module by name (module must be in package)."""
         full_module_name = f"{self._package}.{module_name}"
-        try:
-            mod = sys.modules.get(full_module_name)
-        except (AttributeError, TypeError) as exc:
-            _LOGGER.debug("Module %s not found: %s", full_module_name, exc)
-            return {}
-
+        mod = sys.modules.get(full_module_name)
         try:
             full_map = deepcopy(getattr(mod, map_attr))
         except (AttributeError, TypeError) as exc:
@@ -190,20 +212,28 @@ class BaseRegisterMapManager:
             filtered_map = self._filter_cooling_entries(module_name, filtered_map)
         return filtered_map
 
-    def _filter_cooling_entries(self, module_name: str, register_map: dict[str, Any]) -> dict[str, Any]:
+    def _filter_cooling_entries(
+        self, module_name: str, register_map: dict[str, Any]
+    ) -> dict[str, Any]:
         """Remove cooling-only entries from 5.39 maps for non-cooling devices."""
         if module_name == "readings_map_539":
-            return {k: v for k, v in register_map.items() if k not in _COOLING_READ_BLOCKS}
+            return {
+                k: v for k, v in register_map.items() if k not in _COOLING_READ_BLOCKS
+            }
         if module_name == "write_map_539":
-            return {k: v for k, v in register_map.items() if k not in _COOLING_WRITE_KEYS}
+            return {
+                k: v for k, v in register_map.items() if k not in _COOLING_WRITE_KEYS
+            }
         return register_map
 
-    def _normalize_name(self, name) -> str:
+    def _normalize_name(self, name: Any) -> Any:
         """Normalize a sensor name for comparison by stripping whitespace."""
         return name.strip() if isinstance(name, str) else name
 
     @staticmethod
-    def _inherit_meta(entry, base_entry):
+    def _inherit_meta(
+        entry: tuple[Any, ...], base_entry: tuple[Any, ...] | None
+    ) -> tuple[Any, ...]:
         """Return ``entry`` with ``base_entry``'s meta dict if it has none.
 
         Read-map entries are ``(name, offset, length, decode, factor[, meta])``.
@@ -212,7 +242,9 @@ class BaseRegisterMapManager:
             return entry
         return (*entry, base_entry[5])
 
-    def _merge_maps(self, base: dict, override: dict) -> dict:
+    def _merge_maps(
+        self, base: dict[str, Any], override: dict[str, Any]
+    ) -> dict[str, Any]:
         """Merge base and override maps in a predictable way."""
         merged = deepcopy(base) if base else {}
         if not override:
@@ -241,7 +273,8 @@ class BaseRegisterMapManager:
                         override_names = set()
                     # Keep entries from base that are not in override, then add all override entries
                     merged[block] = [
-                        e for e in merged[block]
+                        e
+                        for e in merged[block]
                         if self._normalize_name(e[0]) not in override_names
                     ] + entries
                 else:
@@ -251,7 +284,7 @@ class BaseRegisterMapManager:
                 merged[block] = deepcopy(entries)
         return merged
 
-    def get_all_registers(self) -> dict:
+    def get_all_registers(self) -> dict[str, Any]:
         """Get the merged register map."""
         return self._merged_map
 
@@ -308,6 +341,27 @@ class RegisterMapManager(BaseRegisterMapManager):
             entry_type=list,
             has_cooling=has_cooling,
         )
+        self._fields: dict[str, list[ReadField]] = {
+            block: _read_fields(block, entries)
+            for block, entries in self._merged_map.items()
+            if isinstance(entries, list)
+        }
+
+    def fields(self) -> dict[str, list[ReadField]]:
+        """Return the typed fields of every block, keyed by block ("pxxFB")."""
+        return self._fields
+
+    def block_fields(self, block: str) -> list[ReadField]:
+        """Return the typed fields of one block (empty if the block is unknown)."""
+        return self._fields.get(block, [])
+
+    def find_field(self, block: str, name: str) -> ReadField | None:
+        """Return the first field of ``block`` called ``name``, or None."""
+        wanted = normalize_field_name(name)
+        for read_field in self.block_fields(block):
+            if read_field.name == wanted:
+                return read_field
+        return None
 
 
 class RegisterMapManagerWrite(BaseRegisterMapManager):
@@ -327,8 +381,24 @@ class RegisterMapManagerWrite(BaseRegisterMapManager):
         # derived from the read register maps so that block read-modify-write works.
         if firmware_version and firmware_version.startswith("2"):
             self._enrich_2xx_write_entries()
+        self._params: dict[str, WriteParam] = {}
+        for name, entry in self._merged_map.items():
+            if not isinstance(entry, dict) or "command" not in entry:
+                # A 2.x entry whose parent block is unknown has no register.
+                continue
+            self._params[name] = WriteParam.from_entry(name, entry)
 
-    def _merge_maps(self, base: dict, override: dict) -> dict:
+    def params(self) -> dict[str, WriteParam]:
+        """Return every writable parameter by name, typed."""
+        return self._params
+
+    def param(self, name: str) -> WriteParam | None:
+        """Return the parameter called ``name``, or None."""
+        return self._params.get(name)
+
+    def _merge_maps(
+        self, base: dict[str, Any], override: dict[str, Any]
+    ) -> dict[str, Any]:
         """For write maps prefer a simple dict update behaviour."""
         merged = deepcopy(base) if base else {}
         merged.update(deepcopy(override) or {})
@@ -340,56 +410,27 @@ class RegisterMapManagerWrite(BaseRegisterMapManager):
         For 2xx firmware, each writable parameter lives inside a larger register block.
         Writing requires reading the complete block, modifying the relevant bytes, and
         writing the whole block back.  This method cross-references the read register
-        maps (register_map_206, register_map_214, register_map_214j) to discover the
-        byte offset, length, and scaling factor for each parameter, then stores those
-        values into the write-map entry alongside a ``write_mode="block"`` flag so that
-        entity code can dispatch to the correct write path.
+        maps to discover the byte offset, length, and scaling factor for each
+        parameter, then stores those values into the write-map entry alongside a
+        ``write_mode="block"`` flag so that entity code can dispatch to the correct
+        write path.
 
         Only entries with ``type="pclean"`` are promoted to ``type="number"`` here.
         Entries with ``type="ptime"`` (schedule start/end times) require a different
         time-encoding and are left unchanged for now.
         """
-        # Build lookup: stripped_param_name → (hex_block_addr, offset, length, factor)
-        # from all 2xx-series read register maps.
-        param_lookup: dict[str, tuple[str, int, int, float]] = {}
-        for mod_name in ("register_map_206", "register_map_214", "register_map_214j"):
-            full_name = f"{self._package}.{mod_name}"
-            mod = sys.modules.get(full_name)
-            if mod is None:
-                continue
-            reg_map = getattr(mod, "REGISTER_MAP", {})
-            for block_key, entries in reg_map.items():
-                if not isinstance(entries, list) or not block_key.startswith("pxx"):
-                    continue
-                hex_addr = block_key[3:]  # e.g. "pxx17" → "17"
-                for entry in entries:
-                    if not isinstance(entry, tuple) or len(entry) < 5:
-                        continue
-                    # entry: (name_str, offset, length, decode_type, factor, ...)
-                    raw_name: str = entry[0].strip().rstrip(":").strip()
-                    offset: int = entry[1]
-                    length: int = entry[2]
-                    factor: float = float(entry[4]) if entry[4] else 1.0
-                    if raw_name and raw_name not in param_lookup:
-                        param_lookup[raw_name] = (hex_addr, offset, length, factor)
+        fallback_layouts = self._fallback_2xx_layouts()
+        own_layouts = self._own_block_layouts()
+        parent_block_map = self._parent_block_map()
 
-        # Load the parent→block-address mapping from write_map_206.
-        full_wm = f"{self._package}.write_map_206"
-        wm_mod = sys.modules.get(full_wm)
-        parent_block_map: dict[str, str] = (
-            getattr(wm_mod, "PARENT_BLOCK_MAP", {}) if wm_mod else {}
-        )
-
-        # Enrich write entries that have a "parent" field but no "command".
+        # Enrich write entries that have a "parent" field but no "command";
+        # entries with a command are already enriched or carry their own.
         for name, entry in self._merged_map.items():
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or "command" in entry:
                 continue
-            if "command" in entry:
-                continue  # Already enriched or a non-2xx entry with its own command.
             parent = entry.get("parent")
             if parent is None:
                 continue
-
             block_addr = parent_block_map.get(parent)
             if block_addr is None:
                 _LOGGER.debug(
@@ -399,28 +440,70 @@ class RegisterMapManagerWrite(BaseRegisterMapManager):
                 )
                 continue
 
-            entry["command"] = block_addr
-
-            # Look up offset / length / factor from the read register maps.
-            if name in param_lookup:
-                _, nibble_offset, nibble_length, factor = param_lookup[name]
-                # Register map offsets/lengths are in nibbles (FHEM convention).
-                # Convert to bytes so read_value and write_block_value can use them
-                # directly (same conversion as sensor.py async_setup_entry).
-                entry["offset"] = nibble_offset // 2
-                entry["length"] = (nibble_length + 1) // 2
-                entry["write_mode"] = "block"
-                # step = 1/factor so encode/decode functions scale correctly.
-                step_val = (1.0 / factor) if factor else 1.0
-                entry["step"] = str(step_val)
-            else:
-                _LOGGER.debug(
-                    "No register map entry found for 2xx write parameter '%s'",
-                    name,
+            layout = own_layouts.get((name, block_addr.upper()))
+            if layout is None:
+                layout = fallback_layouts.get(name)
+            if layout is None:
+                # Without its place in the block, a write would be a plain SET
+                # to the block register and overwrite its first bytes.
+                _LOGGER.warning(
+                    "No block layout for 2xx write parameter '%s'; skipping", name
                 )
+                continue
+            entry["command"] = block_addr
+            _apply_block_layout(entry, layout)
 
             # Promote "pclean" to the standard "number" HA entity type.
             # "ptime" entries are left unchanged for now (different encoding needed).
             if entry.get("type") == "pclean":
                 entry["type"] = "number"
 
+    def _fallback_2xx_layouts(self) -> dict[str, ReadField]:
+        """Return each parameter's layout from the 2xx read register maps.
+
+        The first map that defines a parameter wins, so the running
+        firmware's own map comes first: 2.14 lays out e.g. the pFan block
+        (01) differently from 2.06.
+        """
+        map_order = ["register_map_206", "register_map_214", "register_map_214j"]
+        own_map = f"register_map_{self.firmware_version}"
+        if own_map in map_order:
+            map_order.remove(own_map)
+            map_order.insert(0, own_map)
+
+        layouts: dict[str, ReadField] = {}
+        for mod_name in map_order:
+            mod = sys.modules.get(f"{self._package}.{mod_name}")
+            if mod is None:
+                continue
+            for block_key, entries in getattr(mod, "REGISTER_MAP", {}).items():
+                if not block_key.startswith("pxx"):
+                    continue
+                for read_field in _read_fields(block_key, entries):
+                    if read_field.name:
+                        layouts.setdefault(read_field.name, read_field)
+        return layouts
+
+    def _own_block_layouts(self) -> dict[tuple[str, str], ReadField]:
+        """Return (name, block address) → layout from the firmware's read map.
+
+        The running firmware's merged read map (what its sensors decode) is
+        authoritative for the block a parameter lives in: e.g. 2.14 lays
+        out the pFan block (01) with 1-byte fields where 2.06 uses 2 bytes,
+        and that layout lives in readings_map_214, not register_map_214.
+        """
+        layouts: dict[tuple[str, str], ReadField] = {}
+        own_fields = RegisterMapManager(
+            self.firmware_version, has_cooling=self._has_cooling
+        ).fields()
+        for block_key, block_fields in own_fields.items():
+            for read_field in block_fields:
+                layouts.setdefault((read_field.name, block_key[3:].upper()), read_field)
+        return layouts
+
+    def _parent_block_map(self) -> dict[str, str]:
+        """Return write_map_206's mapping of parent name → block address."""
+        wm_mod = sys.modules.get(f"{self._package}.write_map_206")
+        return cast(
+            "dict[str, str]", getattr(wm_mod, "PARENT_BLOCK_MAP", {}) if wm_mod else {}
+        )

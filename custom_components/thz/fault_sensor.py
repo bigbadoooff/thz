@@ -16,13 +16,13 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from ._typing_compat import get_runtime_data
 from .const import DOMAIN
+from .devices import thz_device_info
 from .fault_state import STATUS_FAULT, STATUS_OK, STORAGE_VERSION, THZFaultTracker
+from .runtime_data import THZConfigEntry
 from .value_maps import STATE_NONE, state_options, to_state
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
     from ._typing_compat import AddConfigEntryEntitiesCallback
@@ -40,23 +40,24 @@ def supports_fault_memory(register_manager: Any) -> bool:
     Firmware 4.x/5.x store the fault number in one byte at byte offset 4
     (nibble 8); 2.xx firmware uses a different, two-byte layout.
     """
-    for entry in register_manager.get_registers_for_block(D1_BLOCK):
-        if entry[0].strip().rstrip(":").strip() == "fault0CODE":
-            return bool(entry[1] == 8 and entry[2] == 2)
-    return False
+    read_field = register_manager.find_field(D1_BLOCK, "fault0CODE")
+    return read_field is not None and (
+        read_field.nibble_offset,
+        read_field.nibble_length,
+    ) == (8, 2)
 
 
 async def async_setup_fault_sensors(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Create the fault-memory sensors and store the tracker for services."""
-    entry_data = get_runtime_data(config_entry)
-    coordinator = entry_data["coordinators"].get(D1_BLOCK)
+    entry_data = config_entry.runtime_data
+    coordinator = entry_data.polled_coordinator(D1_BLOCK)
     if coordinator is None:
         return
-    if not supports_fault_memory(entry_data["register_manager"]):
+    if not supports_fault_memory(entry_data.register_manager):
         _LOGGER.debug("Fault memory sensors skipped: unsupported pxxD1 layout")
         return
 
@@ -66,8 +67,8 @@ async def async_setup_fault_sensors(
     await tracker.async_load()
     tracker.process(coordinator.data)
     await tracker.async_save()
-    entry_data["fault_tracker"] = tracker
-    entry_data["fault_source"] = coordinator
+    entry_data.fault_tracker = tracker
+    entry_data.fault_source = coordinator
 
     def _on_update() -> None:
         tracker.process(coordinator.data)
@@ -77,7 +78,7 @@ async def async_setup_fault_sensors(
     # Registered before the entities so the tracker is current when they read it.
     config_entry.async_on_unload(coordinator.async_add_listener(_on_update))
 
-    device_id = entry_data["device_id"]
+    device_id = entry_data.device_id
     async_add_entities(
         [
             THZFaultStatusSensor(coordinator, tracker, device_id),
@@ -104,10 +105,21 @@ class _THZFaultSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"thz_{device_id}_fault_{self.KEY}"
         self._attr_translation_key = f"fault_{self.KEY}"
 
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity with the device."""
-        return {"identifiers": {(DOMAIN, self._device_id)}}
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )
 
     @property
     def _state(self) -> dict[str, Any] | None:
@@ -119,7 +131,7 @@ class THZFaultStatusSensor(_THZFaultSensor):
 
     KEY = "status"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = [STATUS_OK, STATUS_FAULT]
+    _attr_options = [STATUS_OK, STATUS_FAULT]  # noqa: RUF012 - HA attribute
 
     @property
     def native_value(self) -> str | None:

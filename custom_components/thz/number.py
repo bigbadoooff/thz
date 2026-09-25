@@ -1,27 +1,32 @@
 """THZ Number Entity Platform."""
+
 from __future__ import annotations
 
 import logging
+from typing import cast
 
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import (
+    NumberDeviceClass,
+    NumberEntity,
+    NumberMode,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .base_entity import THZBaseEntity
+from .base_entity import THZParameterEntity
 from .entity_translations import get_translation_key
-from .const import (
-    WRITE_REGISTER_OFFSET,
-    WRITE_REGISTER_LENGTH,
-)
+from .parameter_io import async_write_parameter, parameter_length
 from .platform_setup import async_setup_write_platform
+from .register_maps.model import WriteParam
 from .thz_device import THZDevice
 from .value_codec import THZValueCodec
+from .write_errors import raise_write_errors
 
 _LOGGER = logging.getLogger(__name__)
 
-# Each entity polls and writes to the device directly (no coordinator);
-# limit to one in-flight update/service call at a time.
+# Values come from the parameter poller or a block coordinator; writes go
+# to the device directly, one at a time.
 PARALLEL_UPDATES = 1
 
 
@@ -36,16 +41,15 @@ async def async_setup_entry(
     )
 
 
-class THZNumber(THZBaseEntity, NumberEntity):
+class THZNumber(THZParameterEntity, NumberEntity):
     """Representation of a THZ Number entity."""
 
     def __init__(
         self,
         name: str,
-        entry: dict,
+        entry: WriteParam,
         device: THZDevice,
         device_id: str,
-        scan_interval: int | None = None,
         entity_id_style: str = "default",
         entity_visibility: str = "default",
         entity_id_prefix: str | None = None,
@@ -54,10 +58,9 @@ class THZNumber(THZBaseEntity, NumberEntity):
 
         Args:
             name: The name of the number entity.
-            entry: The register entry dict containing configuration.
+            entry: The write-map parameter.
             device: The device instance this entity belongs to.
             device_id: The device identifier for linking to device.
-            scan_interval: The scan interval in seconds for polling updates.
             entity_id_style: "default" or "fhem" (see base_entity.py).
             entity_visibility: "default"/"extended"/"all" (see base_entity.py).
             entity_id_prefix: Optional device alias prefix for "fhem"-style
@@ -66,11 +69,10 @@ class THZNumber(THZBaseEntity, NumberEntity):
         # Initialize base class with common properties
         super().__init__(
             name=name,
-            command=entry["command"],
+            command=entry.command,
             device=device,
             device_id=device_id,
-            icon=entry.get("icon"),
-            scan_interval=scan_interval,
+            icon=entry.icon,
             translation_key=get_translation_key(name),
             entity_id_style=entity_id_style,
             entity_visibility=entity_visibility,
@@ -79,91 +81,59 @@ class THZNumber(THZBaseEntity, NumberEntity):
         )
 
         # Number-specific attributes
-        min_value = entry["min"]
-        max_value = entry["max"]
-        step = entry.get("step", 1)
-
-        self._attr_native_min_value = float(min_value) if min_value != "" else 0.0
-        self._attr_native_max_value = float(max_value) if max_value != "" else 100.0
-        self._attr_native_step = float(step) if step != "" else 1.0
-        self._attr_native_unit_of_measurement = entry.get("unit", "")
-        self._attr_device_class = entry.get("device_class")
+        min_value, max_value = entry.min_value, entry.max_value
+        self._attr_native_min_value = min_value if min_value is not None else 0.0
+        self._attr_native_max_value = max_value if max_value is not None else 100.0
+        self._attr_native_step = entry.step if entry.step is not None else 1.0
+        self._attr_native_unit_of_measurement = entry.unit
+        # The map's text ("temperature", or "" for none) as Home Assistant's
+        # device class string.
+        self._attr_device_class = cast("NumberDeviceClass | None", entry.device_class)
         self._attr_mode = NumberMode.BOX
-        self._decode_type = entry["decode_type"]
+        self._decode_type = entry.decode_type
         self._attr_native_value = None
 
-        # Support 2xx firmware block read-modify-write:
-        # "offset" and "length" override the default WRITE_REGISTER_OFFSET/LENGTH
-        # when the parameter lives inside a shared register block.
-        self._read_offset = entry.get("offset", WRITE_REGISTER_OFFSET)
-        self._read_length = entry.get("length", WRITE_REGISTER_LENGTH)
-        self._write_mode = entry.get("write_mode", "direct")
+        # Reads/writes go through parameter_io, which handles both direct
+        # registers and 2xx block parameters (entry.block).
+        self._entry = entry
+        self._read_length = parameter_length(entry)
 
     @property
     def native_value(self) -> float | None:
         """Return the native value of the number."""
         return self._attr_native_value
 
-    async def async_update(self) -> None:
-        """Fetch new state data for the number."""
-        value_bytes = await self._async_read_register(
-            self._read_offset, self._read_length
-        )
-        if value_bytes is None:
-            return
-
+    def _apply_value(self, value_bytes: bytes) -> None:
+        """Decode the parameter's bytes into the number."""
         _LOGGER.debug("Received bytes for %s: %s", self.name, value_bytes.hex())
-
         try:
-            # Use centralized codec for decoding
             value = THZValueCodec.decode_number(
                 value_bytes,
                 self._attr_native_step,
-                self._decode_type
+                self._decode_type,
+                self._entry.signed,
             )
-            _LOGGER.debug("Decoded value for %s: %s", self.name, value)
-            self._attr_native_value = value
         except (ValueError, IndexError, TypeError) as err:
-            _LOGGER.error(
-                "Error decoding number %s: %s", self.name, err, exc_info=True
-            )
-            # Keep previous value on error
+            _LOGGER.error("Error decoding number %s: %s", self.name, err, exc_info=True)
+            return  # keep the previous value
+        _LOGGER.debug("Decoded value for %s: %s", self.name, value)
+        self._attr_native_value = value
 
     async def async_set_native_value(self, value: float) -> None:
         """Set new value for the number."""
         _LOGGER.debug("Setting value for %s to %s", self.name, value)
 
-        try:
-            # Use centralized codec for encoding; pass the register length so 2xx
-            # firmware block parameters (which may be 4 bytes) are encoded correctly.
+        with raise_write_errors(self.name):
+            # Pass the register length so 2xx block parameters (which may be
+            # 1 or 4 bytes) are encoded correctly.
             value_bytes = THZValueCodec.encode_number(
                 value,
                 self._attr_native_step,
                 self._decode_type,
                 self._read_length,
             )
+            await async_write_parameter(self._device, self._entry, value_bytes)
 
-            if self._write_mode == "block":
-                await self._device.async_execute(
-                    self.hass,
-                    self._device.write_block_value,
-                    bytes.fromhex(self._command),
-                    self._read_offset,
-                    self._read_length,
-                    value_bytes,
-                )
-            else:
-                await self._device.async_execute(
-                    self.hass,
-                    self._device.write_value,
-                    bytes.fromhex(self._command),
-                    value_bytes,
-                )
-
-            self._attr_native_value = value
-            self.async_write_ha_state()  # Optimistically update UI; next poll confirms
-        except (ValueError, TypeError, ConnectionError, RuntimeError, OSError) as err:
-            _LOGGER.error(
-                "Error encoding number %s value %s: %s",
-                self.name, value, err, exc_info=True
-            )
+        self._attr_native_value = value
+        self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()

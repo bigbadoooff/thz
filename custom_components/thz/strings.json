@@ -7,9 +7,13 @@
         "data": {
           "connection_type": "Connection Type",
           "enable_hc2": "Enable HC2 entities",
+          "split_devices": "Split into sub-devices",
           "alias": "Device Name",
           "entity_id_style": "Entity ID Style",
           "entity_visibility": "Entity Visibility"
+        },
+        "data_description": {
+          "split_devices": "Group the entities into sub-devices (heating circuits, hot water, ventilation, compressor, solar, cooling). Changes the displayed entity names; entity IDs stay the same."
         }
       },
       "reconfigure": {
@@ -93,6 +97,7 @@
           "refresh_pxxF2": "Poll interval: Heat Request & Operating Mode (s)",
           "refresh_pxxF3": "Poll interval: DHW Status (s)",
           "refresh_pxxF4": "Poll interval: Heating Circuit Status (s)",
+          "refresh_pxxF5": "Poll interval: Heating Circuit 2 Status (s)",
           "refresh_pxxFC": "Poll interval: Date & Time (s)",
           "refresh_pxxFD": "Poll interval: Firmware Date (s)",
           "refresh_pxxFE": "Poll interval: Hardware/Software Version (s)",
@@ -146,15 +151,19 @@
           "refresh_pxx0C0264": "Poll interval: Dew Point HC2 (s)",
           "refresh_pxx0C0011": "Poll interval: Inside temperature HC2 (Room controller) (s)",
           "enable_hc2": "Enable HC2 entities",
+          "split_devices": "Split into sub-devices",
           "entity_id_style": "Entity ID Style",
           "entity_visibility": "Entity Visibility",
           "firmware_override": "Firmware Override",
           "auto_sync_clock": "Auto-Sync Clock"
+        },
+        "data_description": {
+          "split_devices": "Group the entities into sub-devices (heating circuits, hot water, ventilation, compressor, solar, cooling). Changes the displayed entity names; entity IDs stay the same."
         }
       },
       "setup_ip": {
         "title": "Network Connection Setup",
-        "description": "Configure the network connection to your THZ heat pump. Enter the IP address or hostname of your ser2net server and the port number (default: 2217).",
+        "description": "Configure the network connection to your THZ heat pump. Enter the IP address or hostname of your ser2net server and the port number (default: 2323).",
         "data": {
           "host": "IP Address or Hostname",
           "port": "Port",
@@ -251,6 +260,7 @@
           "refresh_pxxF2": "Poll interval: Heat Request & Operating Mode (s)",
           "refresh_pxxF3": "Poll interval: DHW Status (s)",
           "refresh_pxxF4": "Poll interval: Heating Circuit Status (s)",
+          "refresh_pxxF5": "Poll interval: Heating Circuit 2 Status (s)",
           "refresh_pxxFC": "Poll interval: Date & Time (s)",
           "refresh_pxxFD": "Poll interval: Firmware Date (s)",
           "refresh_pxxFE": "Poll interval: Hardware/Software Version (s)",
@@ -314,12 +324,35 @@
       "reconfigured": "The THZ integration has been reconfigured successfully.",
       "missing_entry_id": "No config entry ID was provided. Cannot continue reconfiguration.",
       "invalid_entry_id": "The provided config entry ID is invalid. Cannot continue reconfiguration.",
-      "no_data_in_entry": "No configuration data found in the entry. Cannot continue reconfiguration.",
-      "cannot_detect_blocks": "Failed to read firmware or available blocks from the device. Please check your connection and try again."
+      "cannot_detect_blocks": "Failed to read firmware or available blocks from the device. Please check your connection and try again.",
+      "already_configured": "This THZ device is already configured."
     },
     "error": {
       "invalid_host": "Invalid IP address or hostname. Please enter a valid IPv4, IPv6 address, or hostname.",
       "invalid_port": "Invalid port number. Port must be between 1 and 65535."
+    }
+  },
+  "device": {
+    "heating": {
+      "name": "{device_name} Heating circuit 1"
+    },
+    "heating_hc2": {
+      "name": "{device_name} Heating circuit 2"
+    },
+    "dhw": {
+      "name": "{device_name} Hot water"
+    },
+    "ventilation": {
+      "name": "{device_name} Ventilation"
+    },
+    "compressor": {
+      "name": "{device_name} Compressor"
+    },
+    "solar": {
+      "name": "{device_name} Solar"
+    },
+    "cooling": {
+      "name": "{device_name} Cooling"
     }
   },
   "entity": {
@@ -329,9 +362,21 @@
       },
       "heating_circuit_2": {
         "name": "Heating Circuit 2"
-      },
-      "dhw_heating": {
-        "name": "Domestic Hot Water"
+      }
+    },
+    "water_heater": {
+      "dhw": {
+        "name": "Hot Water"
+      }
+    },
+    "fan": {
+      "ventilation": {
+        "name": "Ventilation",
+        "state_attributes": {
+          "stage": {
+            "name": "Stage"
+          }
+        }
       }
     },
     "sensor": {
@@ -364,96 +409,6 @@
       },
       "condenser_temp": {
         "name": "Condenser Temperature"
-      },
-      "mixer_open": {
-        "name": "Mixer Open"
-      },
-      "mixer_closed": {
-        "name": "Mixer Closed"
-      },
-      "heat_pipe_valve": {
-        "name": "Heat Pipe Valve"
-      },
-      "diverter_valve": {
-        "name": "Diverter Valve"
-      },
-      "dhw_pump": {
-        "name": "Circulation Hot Water"
-      },
-      "heating_circuit_pump": {
-        "name": "Circulation Heating"
-      },
-      "solar_pump": {
-        "name": "Solar Pump"
-      },
-      "compressor": {
-        "name": "Compressor"
-      },
-      "booster_stage_3": {
-        "name": "Booster Stage 3"
-      },
-      "booster_stage_2": {
-        "name": "Booster Stage 2"
-      },
-      "booster_stage_1": {
-        "name": "Booster Stage 1"
-      },
-      "switching_prog": {
-        "name": "Switching Program"
-      },
-      "heating_hc": {
-        "name": "Heating HC"
-      },
-      "heating_dhw": {
-        "name": "Heating DHW"
-      },
-      "booster_hc": {
-        "name": "Booster HC"
-      },
-      "filter_both": {
-        "name": "Filter Both"
-      },
-      "vent_stage": {
-        "name": "Ventilation Stage"
-      },
-      "pump_hc": {
-        "name": "Circulation Pump"
-      },
-      "defrost": {
-        "name": "Defrost"
-      },
-      "filter_up": {
-        "name": "Filter Up"
-      },
-      "filter_down": {
-        "name": "Filter Down"
-      },
-      "cooling": {
-        "name": "Cooling"
-      },
-      "service": {
-        "name": "Service"
-      },
-      "high_pressure_sensor": {
-        "name": "High Pressure Sensor"
-      },
-      "low_pressure_sensor": {
-        "name": "Low Pressure Sensor"
-      },
-      "evaporator_ice_monitor": {
-        "name": "Evaporator Ice Monitor"
-      },
-      "signal_anode": {
-        "name": "Signal Anode"
-      },
-      "evu_release": {
-        "name": "EVU Release"
-      },
-      "oven_fireplace": {
-        "name": "Oven/Fireplace"
-      },
-      "stb": {
-        "name": "Safety Temperature Limiter"
       },
       "output_ventilator_power": {
         "name": "Output Ventilator Power"
@@ -538,12 +493,6 @@
       },
       "inside_temp": {
         "name": "Inside Temperature"
-      },
-      "window_open": {
-        "name": "Window Open"
-      },
-      "quick_air_vent": {
-        "name": "Quick Air Vent"
       },
       "flow_rate": {
         "name": "Flow Rate"
@@ -1256,29 +1205,8 @@
       "prog_dhw_end_time": {
         "name": "Program DHW End Time"
       },
-      "prog_dhw_friday": {
-        "name": "Program DHW Friday"
-      },
-      "prog_dhw_monday": {
-        "name": "Program DHW Monday"
-      },
-      "prog_dhw_saturday": {
-        "name": "Program DHW Saturday"
-      },
       "prog_dhw_start_time": {
         "name": "Program DHW Start Time"
-      },
-      "prog_dhw_sunday": {
-        "name": "Program DHW Sunday"
-      },
-      "prog_dhw_thursday": {
-        "name": "Program DHW Thursday"
-      },
-      "prog_dhw_tuesday": {
-        "name": "Program DHW Tuesday"
-      },
-      "prog_dhw_wednesday": {
-        "name": "Program DHW Wednesday"
       },
       "prog_fan1_enable": {
         "name": "Program Fan 1 Enabled"
@@ -1286,29 +1214,8 @@
       "prog_fan1_end_time": {
         "name": "Program Fan 1 End Time"
       },
-      "prog_fan1_friday": {
-        "name": "Program Fan 1 Friday"
-      },
-      "prog_fan1_monday": {
-        "name": "Program Fan 1 Monday"
-      },
-      "prog_fan1_saturday": {
-        "name": "Program Fan 1 Saturday"
-      },
       "prog_fan1_start_time": {
         "name": "Program Fan 1 Start Time"
-      },
-      "prog_fan1_sunday": {
-        "name": "Program Fan 1 Sunday"
-      },
-      "prog_fan1_thursday": {
-        "name": "Program Fan 1 Thursday"
-      },
-      "prog_fan1_tuesday": {
-        "name": "Program Fan 1 Tuesday"
-      },
-      "prog_fan1_wednesday": {
-        "name": "Program Fan 1 Wednesday"
       },
       "prog_fan2_enable": {
         "name": "Program Fan 2 Enabled"
@@ -1316,29 +1223,8 @@
       "prog_fan2_end_time": {
         "name": "Program Fan 2 End Time"
       },
-      "prog_fan2_friday": {
-        "name": "Program Fan 2 Friday"
-      },
-      "prog_fan2_monday": {
-        "name": "Program Fan 2 Monday"
-      },
-      "prog_fan2_saturday": {
-        "name": "Program Fan 2 Saturday"
-      },
       "prog_fan2_start_time": {
         "name": "Program Fan 2 Start Time"
-      },
-      "prog_fan2_sunday": {
-        "name": "Program Fan 2 Sunday"
-      },
-      "prog_fan2_thursday": {
-        "name": "Program Fan 2 Thursday"
-      },
-      "prog_fan2_tuesday": {
-        "name": "Program Fan 2 Tuesday"
-      },
-      "prog_fan2_wednesday": {
-        "name": "Program Fan 2 Wednesday"
       },
       "prog_hc1_enable": {
         "name": "Program HC1 Enabled"
@@ -1346,29 +1232,8 @@
       "prog_hc1_end_time": {
         "name": "Program HC1 End Time"
       },
-      "prog_hc1_friday": {
-        "name": "Program HC1 Friday"
-      },
-      "prog_hc1_monday": {
-        "name": "Program HC1 Monday"
-      },
-      "prog_hc1_saturday": {
-        "name": "Program HC1 Saturday"
-      },
       "prog_hc1_start_time": {
         "name": "Program HC1 Start Time"
-      },
-      "prog_hc1_sunday": {
-        "name": "Program HC1 Sunday"
-      },
-      "prog_hc1_thursday": {
-        "name": "Program HC1 Thursday"
-      },
-      "prog_hc1_tuesday": {
-        "name": "Program HC1 Tuesday"
-      },
-      "prog_hc1_wednesday": {
-        "name": "Program HC1 Wednesday"
       },
       "prog_hc2_enable": {
         "name": "Program HC2 Enabled"
@@ -1376,29 +1241,8 @@
       "prog_hc2_end_time": {
         "name": "Program HC2 End Time"
       },
-      "prog_hc2_friday": {
-        "name": "Program HC2 Friday"
-      },
-      "prog_hc2_monday": {
-        "name": "Program HC2 Monday"
-      },
-      "prog_hc2_saturday": {
-        "name": "Program HC2 Saturday"
-      },
       "prog_hc2_start_time": {
         "name": "Program HC2 Start Time"
-      },
-      "prog_hc2_sunday": {
-        "name": "Program HC2 Sunday"
-      },
-      "prog_hc2_thursday": {
-        "name": "Program HC2 Thursday"
-      },
-      "prog_hc2_tuesday": {
-        "name": "Program HC2 Tuesday"
-      },
-      "prog_hc2_wednesday": {
-        "name": "Program HC2 Wednesday"
       },
       "prog_state_dhw": {
         "name": "Program State DHW",
@@ -1572,12 +1416,6 @@
       "x76": {
         "name": "Register X76"
       },
-      "power_nd": {
-        "name": "Power Nd"
-      },
-      "power_hd": {
-        "name": "Power Hd"
-      },
       "fault_status": {
         "name": "Fault status",
         "state": {
@@ -1631,9 +1469,6 @@
       }
     },
     "number": {
-      "op_mode": {
-        "name": "Operating Mode"
-      },
       "room_temp_day": {
         "name": "Room Temperature Day"
       },
@@ -1736,15 +1571,6 @@
       "summer_mode_hysteresis": {
         "name": "Summer Mode Hysteresis"
       },
-      "hysteresis_6": {
-        "name": "Hysteresis 6"
-      },
-      "hysteresis_7": {
-        "name": "Hysteresis 7"
-      },
-      "hysteresis_8": {
-        "name": "Hysteresis 8"
-      },
       "hysteresis_asymmetry": {
         "name": "Hysteresis Asymmetry"
       },
@@ -1832,17 +1658,8 @@
       "enable_solar": {
         "name": "Enable Solar"
       },
-      "diff_temp_solar_loading": {
-        "name": "Differential Temperature Solar Loading"
-      },
-      "delay_comp_start_solar": {
-        "name": "Delay Compressor Start Solar"
-      },
       "dhw_temp_solar_mode": {
         "name": "DHW Temperature Solar Mode"
-      },
-      "enable_dhw_buffer": {
-        "name": "Enable DHW Buffer"
       },
       "solar_hysteresis": {
         "name": "Solar Hysteresis"
@@ -1886,12 +1703,6 @@
       "prog_dhw_enable": {
         "name": "DHW Program Enable"
       },
-      "prog_dhw_start_time": {
-        "name": "DHW Program Start Time"
-      },
-      "prog_dhw_end_time": {
-        "name": "DHW Program End Time"
-      },
       "prog_dhw_monday": {
         "name": "DHW Program Monday"
       },
@@ -1915,12 +1726,6 @@
       },
       "prog_fan1_enable": {
         "name": "Fan 1 Program Enable"
-      },
-      "prog_fan1_start_time": {
-        "name": "Fan 1 Program Start Time"
-      },
-      "prog_fan1_end_time": {
-        "name": "Fan 1 Program End Time"
       },
       "prog_fan1_monday": {
         "name": "Fan 1 Program Monday"
@@ -1946,12 +1751,6 @@
       "prog_fan2_enable": {
         "name": "Fan 2 Program Enable"
       },
-      "prog_fan2_start_time": {
-        "name": "Fan 2 Program Start Time"
-      },
-      "prog_fan2_end_time": {
-        "name": "Fan 2 Program End Time"
-      },
       "prog_fan2_monday": {
         "name": "Fan 2 Program Monday"
       },
@@ -1976,12 +1775,6 @@
       "prog_hc1_enable": {
         "name": "HC1 Program Enable"
       },
-      "prog_hc1_start_time": {
-        "name": "HC1 Program Start Time"
-      },
-      "prog_hc1_end_time": {
-        "name": "HC1 Program End Time"
-      },
       "prog_hc1_monday": {
         "name": "HC1 Program Monday"
       },
@@ -2005,12 +1798,6 @@
       },
       "prog_hc2_enable": {
         "name": "HC2 Program Enable"
-      },
-      "prog_hc2_start_time": {
-        "name": "HC2 Program Start Time"
-      },
-      "prog_hc2_end_time": {
-        "name": "HC2 Program End Time"
       },
       "prog_hc2_monday": {
         "name": "HC2 Program Monday"
@@ -2117,8 +1904,11 @@
       "pasteurisation_temp": {
         "name": "Pasteurisation Temperature"
       },
-      "party_time": {
-        "name": "Party Time"
+      "z_pump_hc": {
+        "name": "Circulation Pump"
+      },
+      "z_pump_dhw": {
+        "name": "Pump DHW"
       }
     },
     "select": {
@@ -2157,18 +1947,6 @@
           "off": "Off",
           "on": "On"
         }
-      },
-      "z_pump_dhw": {
-        "name": "Pump DHW"
-      },
-      "z_pump_hc": {
-        "name": "Circulation Pump"
-      },
-      "z_reset_last10errors": {
-        "name": "Reset Last 10 Errors"
-      },
-      "reset_errors": {
-        "name": "Reset Errors"
       }
     },
     "switch": {
@@ -2187,10 +1965,10 @@
         "name": "Holiday End Time"
       },
       "party_time": {
-        "name": "Party Time"
+        "name": "Party Start"
       },
-      "programhc1_mo_0": {
-        "name": "HC1 Program Monday 1"
+      "party_time_end": {
+        "name": "Party End"
       },
       "programhc1_mo_0_start": {
         "name": "HC1 Program Monday 1 Start"
@@ -2198,17 +1976,11 @@
       "programhc1_mo_0_end": {
         "name": "HC1 Program Monday 1 End"
       },
-      "programhc1_mo_1": {
-        "name": "HC1 Program Monday 2"
-      },
       "programhc1_mo_1_start": {
         "name": "HC1 Program Monday 2 Start"
       },
       "programhc1_mo_1_end": {
         "name": "HC1 Program Monday 2 End"
-      },
-      "programhc1_mo_2": {
-        "name": "HC1 Program Monday 3"
       },
       "programhc1_mo_2_start": {
         "name": "HC1 Program Monday 3 Start"
@@ -2216,17 +1988,11 @@
       "programhc1_mo_2_end": {
         "name": "HC1 Program Monday 3 End"
       },
-      "programhc1_tu_0": {
-        "name": "HC1 Program Tuesday 1"
-      },
       "programhc1_tu_0_start": {
         "name": "HC1 Program Tuesday 1 Start"
       },
       "programhc1_tu_0_end": {
         "name": "HC1 Program Tuesday 1 End"
-      },
-      "programhc1_tu_1": {
-        "name": "HC1 Program Tuesday 2"
       },
       "programhc1_tu_1_start": {
         "name": "HC1 Program Tuesday 2 Start"
@@ -2234,17 +2000,11 @@
       "programhc1_tu_1_end": {
         "name": "HC1 Program Tuesday 2 End"
       },
-      "programhc1_tu_2": {
-        "name": "HC1 Program Tuesday 3"
-      },
       "programhc1_tu_2_start": {
         "name": "HC1 Program Tuesday 3 Start"
       },
       "programhc1_tu_2_end": {
         "name": "HC1 Program Tuesday 3 End"
-      },
-      "programhc1_we_0": {
-        "name": "HC1 Program Wednesday 1"
       },
       "programhc1_we_0_start": {
         "name": "HC1 Program Wednesday 1 Start"
@@ -2252,17 +2012,11 @@
       "programhc1_we_0_end": {
         "name": "HC1 Program Wednesday 1 End"
       },
-      "programhc1_we_1": {
-        "name": "HC1 Program Wednesday 2"
-      },
       "programhc1_we_1_start": {
         "name": "HC1 Program Wednesday 2 Start"
       },
       "programhc1_we_1_end": {
         "name": "HC1 Program Wednesday 2 End"
-      },
-      "programhc1_we_2": {
-        "name": "HC1 Program Wednesday 3"
       },
       "programhc1_we_2_start": {
         "name": "HC1 Program Wednesday 3 Start"
@@ -2270,17 +2024,11 @@
       "programhc1_we_2_end": {
         "name": "HC1 Program Wednesday 3 End"
       },
-      "programhc1_th_0": {
-        "name": "HC1 Program Thursday 1"
-      },
       "programhc1_th_0_start": {
         "name": "HC1 Program Thursday 1 Start"
       },
       "programhc1_th_0_end": {
         "name": "HC1 Program Thursday 1 End"
-      },
-      "programhc1_th_1": {
-        "name": "HC1 Program Thursday 2"
       },
       "programhc1_th_1_start": {
         "name": "HC1 Program Thursday 2 Start"
@@ -2288,17 +2036,11 @@
       "programhc1_th_1_end": {
         "name": "HC1 Program Thursday 2 End"
       },
-      "programhc1_th_2": {
-        "name": "HC1 Program Thursday 3"
-      },
       "programhc1_th_2_start": {
         "name": "HC1 Program Thursday 3 Start"
       },
       "programhc1_th_2_end": {
         "name": "HC1 Program Thursday 3 End"
-      },
-      "programhc1_fr_0": {
-        "name": "HC1 Program Friday 1"
       },
       "programhc1_fr_0_start": {
         "name": "HC1 Program Friday 1 Start"
@@ -2306,17 +2048,11 @@
       "programhc1_fr_0_end": {
         "name": "HC1 Program Friday 1 End"
       },
-      "programhc1_fr_1": {
-        "name": "HC1 Program Friday 2"
-      },
       "programhc1_fr_1_start": {
         "name": "HC1 Program Friday 2 Start"
       },
       "programhc1_fr_1_end": {
         "name": "HC1 Program Friday 2 End"
-      },
-      "programhc1_fr_2": {
-        "name": "HC1 Program Friday 3"
       },
       "programhc1_fr_2_start": {
         "name": "HC1 Program Friday 3 Start"
@@ -2324,17 +2060,11 @@
       "programhc1_fr_2_end": {
         "name": "HC1 Program Friday 3 End"
       },
-      "programhc1_sa_0": {
-        "name": "HC1 Program Saturday 1"
-      },
       "programhc1_sa_0_start": {
         "name": "HC1 Program Saturday 1 Start"
       },
       "programhc1_sa_0_end": {
         "name": "HC1 Program Saturday 1 End"
-      },
-      "programhc1_sa_1": {
-        "name": "HC1 Program Saturday 2"
       },
       "programhc1_sa_1_start": {
         "name": "HC1 Program Saturday 2 Start"
@@ -2342,17 +2072,11 @@
       "programhc1_sa_1_end": {
         "name": "HC1 Program Saturday 2 End"
       },
-      "programhc1_sa_2": {
-        "name": "HC1 Program Saturday 3"
-      },
       "programhc1_sa_2_start": {
         "name": "HC1 Program Saturday 3 Start"
       },
       "programhc1_sa_2_end": {
         "name": "HC1 Program Saturday 3 End"
-      },
-      "programhc1_so_0": {
-        "name": "HC1 Program Sunday 1"
       },
       "programhc1_so_0_start": {
         "name": "HC1 Program Sunday 1 Start"
@@ -2360,17 +2084,11 @@
       "programhc1_so_0_end": {
         "name": "HC1 Program Sunday 1 End"
       },
-      "programhc1_so_1": {
-        "name": "HC1 Program Sunday 2"
-      },
       "programhc1_so_1_start": {
         "name": "HC1 Program Sunday 2 Start"
       },
       "programhc1_so_1_end": {
         "name": "HC1 Program Sunday 2 End"
-      },
-      "programhc1_so_2": {
-        "name": "HC1 Program Sunday 3"
       },
       "programhc1_so_2_start": {
         "name": "HC1 Program Sunday 3 Start"
@@ -2378,17 +2096,11 @@
       "programhc1_so_2_end": {
         "name": "HC1 Program Sunday 3 End"
       },
-      "programhc1_mo_fr_0": {
-        "name": "HC1 Program Mon-Fri 1"
-      },
       "programhc1_mo_fr_0_start": {
         "name": "HC1 Program Mon-Fri 1 Start"
       },
       "programhc1_mo_fr_0_end": {
         "name": "HC1 Program Mon-Fri 1 End"
-      },
-      "programhc1_mo_fr_1": {
-        "name": "HC1 Program Mon-Fri 2"
       },
       "programhc1_mo_fr_1_start": {
         "name": "HC1 Program Mon-Fri 2 Start"
@@ -2396,17 +2108,11 @@
       "programhc1_mo_fr_1_end": {
         "name": "HC1 Program Mon-Fri 2 End"
       },
-      "programhc1_mo_fr_2": {
-        "name": "HC1 Program Mon-Fri 3"
-      },
       "programhc1_mo_fr_2_start": {
         "name": "HC1 Program Mon-Fri 3 Start"
       },
       "programhc1_mo_fr_2_end": {
         "name": "HC1 Program Mon-Fri 3 End"
-      },
-      "programhc1_sa_so_0": {
-        "name": "HC1 Program Sat-Sun 1"
       },
       "programhc1_sa_so_0_start": {
         "name": "HC1 Program Sat-Sun 1 Start"
@@ -2414,17 +2120,11 @@
       "programhc1_sa_so_0_end": {
         "name": "HC1 Program Sat-Sun 1 End"
       },
-      "programhc1_sa_so_1": {
-        "name": "HC1 Program Sat-Sun 2"
-      },
       "programhc1_sa_so_1_start": {
         "name": "HC1 Program Sat-Sun 2 Start"
       },
       "programhc1_sa_so_1_end": {
         "name": "HC1 Program Sat-Sun 2 End"
-      },
-      "programhc1_sa_so_2": {
-        "name": "HC1 Program Sat-Sun 3"
       },
       "programhc1_sa_so_2_start": {
         "name": "HC1 Program Sat-Sun 3 Start"
@@ -2432,17 +2132,11 @@
       "programhc1_sa_so_2_end": {
         "name": "HC1 Program Sat-Sun 3 End"
       },
-      "programhc1_mo_so_0": {
-        "name": "HC1 Program All Week 1"
-      },
       "programhc1_mo_so_0_start": {
         "name": "HC1 Program All Week 1 Start"
       },
       "programhc1_mo_so_0_end": {
         "name": "HC1 Program All Week 1 End"
-      },
-      "programhc1_mo_so_1": {
-        "name": "HC1 Program All Week 2"
       },
       "programhc1_mo_so_1_start": {
         "name": "HC1 Program All Week 2 Start"
@@ -2450,17 +2144,11 @@
       "programhc1_mo_so_1_end": {
         "name": "HC1 Program All Week 2 End"
       },
-      "programhc1_mo_so_2": {
-        "name": "HC1 Program All Week 3"
-      },
       "programhc1_mo_so_2_start": {
         "name": "HC1 Program All Week 3 Start"
       },
       "programhc1_mo_so_2_end": {
         "name": "HC1 Program All Week 3 End"
-      },
-      "programhc2_mo_0": {
-        "name": "HC2 Program Monday 1"
       },
       "programhc2_mo_0_start": {
         "name": "HC2 Program Monday 1 Start"
@@ -2468,17 +2156,11 @@
       "programhc2_mo_0_end": {
         "name": "HC2 Program Monday 1 End"
       },
-      "programhc2_mo_1": {
-        "name": "HC2 Program Monday 2"
-      },
       "programhc2_mo_1_start": {
         "name": "HC2 Program Monday 2 Start"
       },
       "programhc2_mo_1_end": {
         "name": "HC2 Program Monday 2 End"
-      },
-      "programhc2_mo_2": {
-        "name": "HC2 Program Monday 3"
       },
       "programhc2_mo_2_start": {
         "name": "HC2 Program Monday 3 Start"
@@ -2486,17 +2168,11 @@
       "programhc2_mo_2_end": {
         "name": "HC2 Program Monday 3 End"
       },
-      "programhc2_tu_0": {
-        "name": "HC2 Program Tuesday 1"
-      },
       "programhc2_tu_0_start": {
         "name": "HC2 Program Tuesday 1 Start"
       },
       "programhc2_tu_0_end": {
         "name": "HC2 Program Tuesday 1 End"
-      },
-      "programhc2_tu_1": {
-        "name": "HC2 Program Tuesday 2"
       },
       "programhc2_tu_1_start": {
         "name": "HC2 Program Tuesday 2 Start"
@@ -2504,17 +2180,11 @@
       "programhc2_tu_1_end": {
         "name": "HC2 Program Tuesday 2 End"
       },
-      "programhc2_tu_2": {
-        "name": "HC2 Program Tuesday 3"
-      },
       "programhc2_tu_2_start": {
         "name": "HC2 Program Tuesday 3 Start"
       },
       "programhc2_tu_2_end": {
         "name": "HC2 Program Tuesday 3 End"
-      },
-      "programhc2_we_0": {
-        "name": "HC2 Program Wednesday 1"
       },
       "programhc2_we_0_start": {
         "name": "HC2 Program Wednesday 1 Start"
@@ -2522,17 +2192,11 @@
       "programhc2_we_0_end": {
         "name": "HC2 Program Wednesday 1 End"
       },
-      "programhc2_we_1": {
-        "name": "HC2 Program Wednesday 2"
-      },
       "programhc2_we_1_start": {
         "name": "HC2 Program Wednesday 2 Start"
       },
       "programhc2_we_1_end": {
         "name": "HC2 Program Wednesday 2 End"
-      },
-      "programhc2_we_2": {
-        "name": "HC2 Program Wednesday 3"
       },
       "programhc2_we_2_start": {
         "name": "HC2 Program Wednesday 3 Start"
@@ -2540,17 +2204,11 @@
       "programhc2_we_2_end": {
         "name": "HC2 Program Wednesday 3 End"
       },
-      "programhc2_th_0": {
-        "name": "HC2 Program Thursday 1"
-      },
       "programhc2_th_0_start": {
         "name": "HC2 Program Thursday 1 Start"
       },
       "programhc2_th_0_end": {
         "name": "HC2 Program Thursday 1 End"
-      },
-      "programhc2_th_1": {
-        "name": "HC2 Program Thursday 2"
       },
       "programhc2_th_1_start": {
         "name": "HC2 Program Thursday 2 Start"
@@ -2558,17 +2216,11 @@
       "programhc2_th_1_end": {
         "name": "HC2 Program Thursday 2 End"
       },
-      "programhc2_th_2": {
-        "name": "HC2 Program Thursday 3"
-      },
       "programhc2_th_2_start": {
         "name": "HC2 Program Thursday 3 Start"
       },
       "programhc2_th_2_end": {
         "name": "HC2 Program Thursday 3 End"
-      },
-      "programhc2_fr_0": {
-        "name": "HC2 Program Friday 1"
       },
       "programhc2_fr_0_start": {
         "name": "HC2 Program Friday 1 Start"
@@ -2576,17 +2228,11 @@
       "programhc2_fr_0_end": {
         "name": "HC2 Program Friday 1 End"
       },
-      "programhc2_fr_1": {
-        "name": "HC2 Program Friday 2"
-      },
       "programhc2_fr_1_start": {
         "name": "HC2 Program Friday 2 Start"
       },
       "programhc2_fr_1_end": {
         "name": "HC2 Program Friday 2 End"
-      },
-      "programhc2_fr_2": {
-        "name": "HC2 Program Friday 3"
       },
       "programhc2_fr_2_start": {
         "name": "HC2 Program Friday 3 Start"
@@ -2594,17 +2240,11 @@
       "programhc2_fr_2_end": {
         "name": "HC2 Program Friday 3 End"
       },
-      "programhc2_sa_0": {
-        "name": "HC2 Program Saturday 1"
-      },
       "programhc2_sa_0_start": {
         "name": "HC2 Program Saturday 1 Start"
       },
       "programhc2_sa_0_end": {
         "name": "HC2 Program Saturday 1 End"
-      },
-      "programhc2_sa_1": {
-        "name": "HC2 Program Saturday 2"
       },
       "programhc2_sa_1_start": {
         "name": "HC2 Program Saturday 2 Start"
@@ -2612,17 +2252,11 @@
       "programhc2_sa_1_end": {
         "name": "HC2 Program Saturday 2 End"
       },
-      "programhc2_sa_2": {
-        "name": "HC2 Program Saturday 3"
-      },
       "programhc2_sa_2_start": {
         "name": "HC2 Program Saturday 3 Start"
       },
       "programhc2_sa_2_end": {
         "name": "HC2 Program Saturday 3 End"
-      },
-      "programhc2_so_0": {
-        "name": "HC2 Program Sunday 1"
       },
       "programhc2_so_0_start": {
         "name": "HC2 Program Sunday 1 Start"
@@ -2630,17 +2264,11 @@
       "programhc2_so_0_end": {
         "name": "HC2 Program Sunday 1 End"
       },
-      "programhc2_so_1": {
-        "name": "HC2 Program Sunday 2"
-      },
       "programhc2_so_1_start": {
         "name": "HC2 Program Sunday 2 Start"
       },
       "programhc2_so_1_end": {
         "name": "HC2 Program Sunday 2 End"
-      },
-      "programhc2_so_2": {
-        "name": "HC2 Program Sunday 3"
       },
       "programhc2_so_2_start": {
         "name": "HC2 Program Sunday 3 Start"
@@ -2648,17 +2276,11 @@
       "programhc2_so_2_end": {
         "name": "HC2 Program Sunday 3 End"
       },
-      "programhc2_mo_fr_0": {
-        "name": "HC2 Program Mon-Fri 1"
-      },
       "programhc2_mo_fr_0_start": {
         "name": "HC2 Program Mon-Fri 1 Start"
       },
       "programhc2_mo_fr_0_end": {
         "name": "HC2 Program Mon-Fri 1 End"
-      },
-      "programhc2_mo_fr_1": {
-        "name": "HC2 Program Mon-Fri 2"
       },
       "programhc2_mo_fr_1_start": {
         "name": "HC2 Program Mon-Fri 2 Start"
@@ -2666,17 +2288,11 @@
       "programhc2_mo_fr_1_end": {
         "name": "HC2 Program Mon-Fri 2 End"
       },
-      "programhc2_mo_fr_2": {
-        "name": "HC2 Program Mon-Fri 3"
-      },
       "programhc2_mo_fr_2_start": {
         "name": "HC2 Program Mon-Fri 3 Start"
       },
       "programhc2_mo_fr_2_end": {
         "name": "HC2 Program Mon-Fri 3 End"
-      },
-      "programhc2_sa_so_0": {
-        "name": "HC2 Program Sat-Sun 1"
       },
       "programhc2_sa_so_0_start": {
         "name": "HC2 Program Sat-Sun 1 Start"
@@ -2684,17 +2300,11 @@
       "programhc2_sa_so_0_end": {
         "name": "HC2 Program Sat-Sun 1 End"
       },
-      "programhc2_sa_so_1": {
-        "name": "HC2 Program Sat-Sun 2"
-      },
       "programhc2_sa_so_1_start": {
         "name": "HC2 Program Sat-Sun 2 Start"
       },
       "programhc2_sa_so_1_end": {
         "name": "HC2 Program Sat-Sun 2 End"
-      },
-      "programhc2_sa_so_2": {
-        "name": "HC2 Program Sat-Sun 3"
       },
       "programhc2_sa_so_2_start": {
         "name": "HC2 Program Sat-Sun 3 Start"
@@ -2702,17 +2312,11 @@
       "programhc2_sa_so_2_end": {
         "name": "HC2 Program Sat-Sun 3 End"
       },
-      "programhc2_mo_so_0": {
-        "name": "HC2 Program All Week 1"
-      },
       "programhc2_mo_so_0_start": {
         "name": "HC2 Program All Week 1 Start"
       },
       "programhc2_mo_so_0_end": {
         "name": "HC2 Program All Week 1 End"
-      },
-      "programhc2_mo_so_1": {
-        "name": "HC2 Program All Week 2"
       },
       "programhc2_mo_so_1_start": {
         "name": "HC2 Program All Week 2 Start"
@@ -2720,17 +2324,11 @@
       "programhc2_mo_so_1_end": {
         "name": "HC2 Program All Week 2 End"
       },
-      "programhc2_mo_so_2": {
-        "name": "HC2 Program All Week 3"
-      },
       "programhc2_mo_so_2_start": {
         "name": "HC2 Program All Week 3 Start"
       },
       "programhc2_mo_so_2_end": {
         "name": "HC2 Program All Week 3 End"
-      },
-      "programdhw_mo_0": {
-        "name": "DHW Program Monday 1"
       },
       "programdhw_mo_0_start": {
         "name": "DHW Program Monday 1 Start"
@@ -2738,17 +2336,11 @@
       "programdhw_mo_0_end": {
         "name": "DHW Program Monday 1 End"
       },
-      "programdhw_mo_1": {
-        "name": "DHW Program Monday 2"
-      },
       "programdhw_mo_1_start": {
         "name": "DHW Program Monday 2 Start"
       },
       "programdhw_mo_1_end": {
         "name": "DHW Program Monday 2 End"
-      },
-      "programdhw_mo_2": {
-        "name": "DHW Program Monday 3"
       },
       "programdhw_mo_2_start": {
         "name": "DHW Program Monday 3 Start"
@@ -2756,17 +2348,11 @@
       "programdhw_mo_2_end": {
         "name": "DHW Program Monday 3 End"
       },
-      "programdhw_tu_0": {
-        "name": "DHW Program Tuesday 1"
-      },
       "programdhw_tu_0_start": {
         "name": "DHW Program Tuesday 1 Start"
       },
       "programdhw_tu_0_end": {
         "name": "DHW Program Tuesday 1 End"
-      },
-      "programdhw_tu_1": {
-        "name": "DHW Program Tuesday 2"
       },
       "programdhw_tu_1_start": {
         "name": "DHW Program Tuesday 2 Start"
@@ -2774,17 +2360,11 @@
       "programdhw_tu_1_end": {
         "name": "DHW Program Tuesday 2 End"
       },
-      "programdhw_tu_2": {
-        "name": "DHW Program Tuesday 3"
-      },
       "programdhw_tu_2_start": {
         "name": "DHW Program Tuesday 3 Start"
       },
       "programdhw_tu_2_end": {
         "name": "DHW Program Tuesday 3 End"
-      },
-      "programdhw_we_0": {
-        "name": "DHW Program Wednesday 1"
       },
       "programdhw_we_0_start": {
         "name": "DHW Program Wednesday 1 Start"
@@ -2792,17 +2372,11 @@
       "programdhw_we_0_end": {
         "name": "DHW Program Wednesday 1 End"
       },
-      "programdhw_we_1": {
-        "name": "DHW Program Wednesday 2"
-      },
       "programdhw_we_1_start": {
         "name": "DHW Program Wednesday 2 Start"
       },
       "programdhw_we_1_end": {
         "name": "DHW Program Wednesday 2 End"
-      },
-      "programdhw_we_2": {
-        "name": "DHW Program Wednesday 3"
       },
       "programdhw_we_2_start": {
         "name": "DHW Program Wednesday 3 Start"
@@ -2810,17 +2384,11 @@
       "programdhw_we_2_end": {
         "name": "DHW Program Wednesday 3 End"
       },
-      "programdhw_th_0": {
-        "name": "DHW Program Thursday 1"
-      },
       "programdhw_th_0_start": {
         "name": "DHW Program Thursday 1 Start"
       },
       "programdhw_th_0_end": {
         "name": "DHW Program Thursday 1 End"
-      },
-      "programdhw_th_1": {
-        "name": "DHW Program Thursday 2"
       },
       "programdhw_th_1_start": {
         "name": "DHW Program Thursday 2 Start"
@@ -2828,17 +2396,11 @@
       "programdhw_th_1_end": {
         "name": "DHW Program Thursday 2 End"
       },
-      "programdhw_th_2": {
-        "name": "DHW Program Thursday 3"
-      },
       "programdhw_th_2_start": {
         "name": "DHW Program Thursday 3 Start"
       },
       "programdhw_th_2_end": {
         "name": "DHW Program Thursday 3 End"
-      },
-      "programdhw_fr_0": {
-        "name": "DHW Program Friday 1"
       },
       "programdhw_fr_0_start": {
         "name": "DHW Program Friday 1 Start"
@@ -2846,17 +2408,11 @@
       "programdhw_fr_0_end": {
         "name": "DHW Program Friday 1 End"
       },
-      "programdhw_fr_1": {
-        "name": "DHW Program Friday 2"
-      },
       "programdhw_fr_1_start": {
         "name": "DHW Program Friday 2 Start"
       },
       "programdhw_fr_1_end": {
         "name": "DHW Program Friday 2 End"
-      },
-      "programdhw_fr_2": {
-        "name": "DHW Program Friday 3"
       },
       "programdhw_fr_2_start": {
         "name": "DHW Program Friday 3 Start"
@@ -2864,17 +2420,11 @@
       "programdhw_fr_2_end": {
         "name": "DHW Program Friday 3 End"
       },
-      "programdhw_sa_0": {
-        "name": "DHW Program Saturday 1"
-      },
       "programdhw_sa_0_start": {
         "name": "DHW Program Saturday 1 Start"
       },
       "programdhw_sa_0_end": {
         "name": "DHW Program Saturday 1 End"
-      },
-      "programdhw_sa_1": {
-        "name": "DHW Program Saturday 2"
       },
       "programdhw_sa_1_start": {
         "name": "DHW Program Saturday 2 Start"
@@ -2882,17 +2432,11 @@
       "programdhw_sa_1_end": {
         "name": "DHW Program Saturday 2 End"
       },
-      "programdhw_sa_2": {
-        "name": "DHW Program Saturday 3"
-      },
       "programdhw_sa_2_start": {
         "name": "DHW Program Saturday 3 Start"
       },
       "programdhw_sa_2_end": {
         "name": "DHW Program Saturday 3 End"
-      },
-      "programdhw_so_0": {
-        "name": "DHW Program Sunday 1"
       },
       "programdhw_so_0_start": {
         "name": "DHW Program Sunday 1 Start"
@@ -2900,17 +2444,11 @@
       "programdhw_so_0_end": {
         "name": "DHW Program Sunday 1 End"
       },
-      "programdhw_so_1": {
-        "name": "DHW Program Sunday 2"
-      },
       "programdhw_so_1_start": {
         "name": "DHW Program Sunday 2 Start"
       },
       "programdhw_so_1_end": {
         "name": "DHW Program Sunday 2 End"
-      },
-      "programdhw_so_2": {
-        "name": "DHW Program Sunday 3"
       },
       "programdhw_so_2_start": {
         "name": "DHW Program Sunday 3 Start"
@@ -2918,17 +2456,11 @@
       "programdhw_so_2_end": {
         "name": "DHW Program Sunday 3 End"
       },
-      "programdhw_mo_fr_0": {
-        "name": "DHW Program Mon-Fri 1"
-      },
       "programdhw_mo_fr_0_start": {
         "name": "DHW Program Mon-Fri 1 Start"
       },
       "programdhw_mo_fr_0_end": {
         "name": "DHW Program Mon-Fri 1 End"
-      },
-      "programdhw_mo_fr_1": {
-        "name": "DHW Program Mon-Fri 2"
       },
       "programdhw_mo_fr_1_start": {
         "name": "DHW Program Mon-Fri 2 Start"
@@ -2936,17 +2468,11 @@
       "programdhw_mo_fr_1_end": {
         "name": "DHW Program Mon-Fri 2 End"
       },
-      "programdhw_mo_fr_2": {
-        "name": "DHW Program Mon-Fri 3"
-      },
       "programdhw_mo_fr_2_start": {
         "name": "DHW Program Mon-Fri 3 Start"
       },
       "programdhw_mo_fr_2_end": {
         "name": "DHW Program Mon-Fri 3 End"
-      },
-      "programdhw_sa_so_0": {
-        "name": "DHW Program Sat-Sun 1"
       },
       "programdhw_sa_so_0_start": {
         "name": "DHW Program Sat-Sun 1 Start"
@@ -2954,17 +2480,11 @@
       "programdhw_sa_so_0_end": {
         "name": "DHW Program Sat-Sun 1 End"
       },
-      "programdhw_sa_so_1": {
-        "name": "DHW Program Sat-Sun 2"
-      },
       "programdhw_sa_so_1_start": {
         "name": "DHW Program Sat-Sun 2 Start"
       },
       "programdhw_sa_so_1_end": {
         "name": "DHW Program Sat-Sun 2 End"
-      },
-      "programdhw_sa_so_2": {
-        "name": "DHW Program Sat-Sun 3"
       },
       "programdhw_sa_so_2_start": {
         "name": "DHW Program Sat-Sun 3 Start"
@@ -2972,17 +2492,11 @@
       "programdhw_sa_so_2_end": {
         "name": "DHW Program Sat-Sun 3 End"
       },
-      "programdhw_mo_so_0": {
-        "name": "DHW Program All Week 1"
-      },
       "programdhw_mo_so_0_start": {
         "name": "DHW Program All Week 1 Start"
       },
       "programdhw_mo_so_0_end": {
         "name": "DHW Program All Week 1 End"
-      },
-      "programdhw_mo_so_1": {
-        "name": "DHW Program All Week 2"
       },
       "programdhw_mo_so_1_start": {
         "name": "DHW Program All Week 2 Start"
@@ -2990,17 +2504,11 @@
       "programdhw_mo_so_1_end": {
         "name": "DHW Program All Week 2 End"
       },
-      "programdhw_mo_so_2": {
-        "name": "DHW Program All Week 3"
-      },
       "programdhw_mo_so_2_start": {
         "name": "DHW Program All Week 3 Start"
       },
       "programdhw_mo_so_2_end": {
         "name": "DHW Program All Week 3 End"
-      },
-      "programfan_mo_0": {
-        "name": "Fan Program Monday 1"
       },
       "programfan_mo_0_start": {
         "name": "Fan Program Monday 1 Start"
@@ -3008,17 +2516,11 @@
       "programfan_mo_0_end": {
         "name": "Fan Program Monday 1 End"
       },
-      "programfan_mo_1": {
-        "name": "Fan Program Monday 2"
-      },
       "programfan_mo_1_start": {
         "name": "Fan Program Monday 2 Start"
       },
       "programfan_mo_1_end": {
         "name": "Fan Program Monday 2 End"
-      },
-      "programfan_mo_2": {
-        "name": "Fan Program Monday 3"
       },
       "programfan_mo_2_start": {
         "name": "Fan Program Monday 3 Start"
@@ -3026,17 +2528,11 @@
       "programfan_mo_2_end": {
         "name": "Fan Program Monday 3 End"
       },
-      "programfan_tu_0": {
-        "name": "Fan Program Tuesday 1"
-      },
       "programfan_tu_0_start": {
         "name": "Fan Program Tuesday 1 Start"
       },
       "programfan_tu_0_end": {
         "name": "Fan Program Tuesday 1 End"
-      },
-      "programfan_tu_1": {
-        "name": "Fan Program Tuesday 2"
       },
       "programfan_tu_1_start": {
         "name": "Fan Program Tuesday 2 Start"
@@ -3044,17 +2540,11 @@
       "programfan_tu_1_end": {
         "name": "Fan Program Tuesday 2 End"
       },
-      "programfan_tu_2": {
-        "name": "Fan Program Tuesday 3"
-      },
       "programfan_tu_2_start": {
         "name": "Fan Program Tuesday 3 Start"
       },
       "programfan_tu_2_end": {
         "name": "Fan Program Tuesday 3 End"
-      },
-      "programfan_we_0": {
-        "name": "Fan Program Wednesday 1"
       },
       "programfan_we_0_start": {
         "name": "Fan Program Wednesday 1 Start"
@@ -3062,17 +2552,11 @@
       "programfan_we_0_end": {
         "name": "Fan Program Wednesday 1 End"
       },
-      "programfan_we_1": {
-        "name": "Fan Program Wednesday 2"
-      },
       "programfan_we_1_start": {
         "name": "Fan Program Wednesday 2 Start"
       },
       "programfan_we_1_end": {
         "name": "Fan Program Wednesday 2 End"
-      },
-      "programfan_we_2": {
-        "name": "Fan Program Wednesday 3"
       },
       "programfan_we_2_start": {
         "name": "Fan Program Wednesday 3 Start"
@@ -3080,17 +2564,11 @@
       "programfan_we_2_end": {
         "name": "Fan Program Wednesday 3 End"
       },
-      "programfan_th_0": {
-        "name": "Fan Program Thursday 1"
-      },
       "programfan_th_0_start": {
         "name": "Fan Program Thursday 1 Start"
       },
       "programfan_th_0_end": {
         "name": "Fan Program Thursday 1 End"
-      },
-      "programfan_th_1": {
-        "name": "Fan Program Thursday 2"
       },
       "programfan_th_1_start": {
         "name": "Fan Program Thursday 2 Start"
@@ -3098,17 +2576,11 @@
       "programfan_th_1_end": {
         "name": "Fan Program Thursday 2 End"
       },
-      "programfan_th_2": {
-        "name": "Fan Program Thursday 3"
-      },
       "programfan_th_2_start": {
         "name": "Fan Program Thursday 3 Start"
       },
       "programfan_th_2_end": {
         "name": "Fan Program Thursday 3 End"
-      },
-      "programfan_fr_0": {
-        "name": "Fan Program Friday 1"
       },
       "programfan_fr_0_start": {
         "name": "Fan Program Friday 1 Start"
@@ -3116,17 +2588,11 @@
       "programfan_fr_0_end": {
         "name": "Fan Program Friday 1 End"
       },
-      "programfan_fr_1": {
-        "name": "Fan Program Friday 2"
-      },
       "programfan_fr_1_start": {
         "name": "Fan Program Friday 2 Start"
       },
       "programfan_fr_1_end": {
         "name": "Fan Program Friday 2 End"
-      },
-      "programfan_fr_2": {
-        "name": "Fan Program Friday 3"
       },
       "programfan_fr_2_start": {
         "name": "Fan Program Friday 3 Start"
@@ -3134,17 +2600,11 @@
       "programfan_fr_2_end": {
         "name": "Fan Program Friday 3 End"
       },
-      "programfan_sa_0": {
-        "name": "Fan Program Saturday 1"
-      },
       "programfan_sa_0_start": {
         "name": "Fan Program Saturday 1 Start"
       },
       "programfan_sa_0_end": {
         "name": "Fan Program Saturday 1 End"
-      },
-      "programfan_sa_1": {
-        "name": "Fan Program Saturday 2"
       },
       "programfan_sa_1_start": {
         "name": "Fan Program Saturday 2 Start"
@@ -3152,17 +2612,11 @@
       "programfan_sa_1_end": {
         "name": "Fan Program Saturday 2 End"
       },
-      "programfan_sa_2": {
-        "name": "Fan Program Saturday 3"
-      },
       "programfan_sa_2_start": {
         "name": "Fan Program Saturday 3 Start"
       },
       "programfan_sa_2_end": {
         "name": "Fan Program Saturday 3 End"
-      },
-      "programfan_so_0": {
-        "name": "Fan Program Sunday 1"
       },
       "programfan_so_0_start": {
         "name": "Fan Program Sunday 1 Start"
@@ -3170,17 +2624,11 @@
       "programfan_so_0_end": {
         "name": "Fan Program Sunday 1 End"
       },
-      "programfan_so_1": {
-        "name": "Fan Program Sunday 2"
-      },
       "programfan_so_1_start": {
         "name": "Fan Program Sunday 2 Start"
       },
       "programfan_so_1_end": {
         "name": "Fan Program Sunday 2 End"
-      },
-      "programfan_so_2": {
-        "name": "Fan Program Sunday 3"
       },
       "programfan_so_2_start": {
         "name": "Fan Program Sunday 3 Start"
@@ -3188,17 +2636,11 @@
       "programfan_so_2_end": {
         "name": "Fan Program Sunday 3 End"
       },
-      "programfan_mo_fr_0": {
-        "name": "Fan Program Mon-Fri 1"
-      },
       "programfan_mo_fr_0_start": {
         "name": "Fan Program Mon-Fri 1 Start"
       },
       "programfan_mo_fr_0_end": {
         "name": "Fan Program Mon-Fri 1 End"
-      },
-      "programfan_mo_fr_1": {
-        "name": "Fan Program Mon-Fri 2"
       },
       "programfan_mo_fr_1_start": {
         "name": "Fan Program Mon-Fri 2 Start"
@@ -3206,17 +2648,11 @@
       "programfan_mo_fr_1_end": {
         "name": "Fan Program Mon-Fri 2 End"
       },
-      "programfan_mo_fr_2": {
-        "name": "Fan Program Mon-Fri 3"
-      },
       "programfan_mo_fr_2_start": {
         "name": "Fan Program Mon-Fri 3 Start"
       },
       "programfan_mo_fr_2_end": {
         "name": "Fan Program Mon-Fri 3 End"
-      },
-      "programfan_sa_so_0": {
-        "name": "Fan Program Sat-Sun 1"
       },
       "programfan_sa_so_0_start": {
         "name": "Fan Program Sat-Sun 1 Start"
@@ -3224,17 +2660,11 @@
       "programfan_sa_so_0_end": {
         "name": "Fan Program Sat-Sun 1 End"
       },
-      "programfan_sa_so_1": {
-        "name": "Fan Program Sat-Sun 2"
-      },
       "programfan_sa_so_1_start": {
         "name": "Fan Program Sat-Sun 2 Start"
       },
       "programfan_sa_so_1_end": {
         "name": "Fan Program Sat-Sun 2 End"
-      },
-      "programfan_sa_so_2": {
-        "name": "Fan Program Sat-Sun 3"
       },
       "programfan_sa_so_2_start": {
         "name": "Fan Program Sat-Sun 3 Start"
@@ -3242,26 +2672,17 @@
       "programfan_sa_so_2_end": {
         "name": "Fan Program Sat-Sun 3 End"
       },
-      "programfan_mo_so_0": {
-        "name": "Fan Program All Week 1"
-      },
       "programfan_mo_so_0_start": {
         "name": "Fan Program All Week 1 Start"
       },
       "programfan_mo_so_0_end": {
         "name": "Fan Program All Week 1 End"
       },
-      "programfan_mo_so_1": {
-        "name": "Fan Program All Week 2"
-      },
       "programfan_mo_so_1_start": {
         "name": "Fan Program All Week 2 Start"
       },
       "programfan_mo_so_1_end": {
         "name": "Fan Program All Week 2 End"
-      },
-      "programfan_mo_so_2": {
-        "name": "Fan Program All Week 3"
       },
       "programfan_mo_so_2_start": {
         "name": "Fan Program All Week 3 Start"
@@ -3474,8 +2895,50 @@
       }
     },
     "button": {
+      "reset_errors": {
+        "name": "Reset Errors"
+      },
       "z_reset_last10errors": {
         "name": "Reset Fault Log"
+      }
+    },
+    "event": {
+      "fault": {
+        "name": "Fault",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "fault": "New fault"
+            }
+          },
+          "fault_number": {
+            "name": "Fault number"
+          },
+          "fault_code": {
+            "name": "Fault code"
+          },
+          "description": {
+            "name": "Description"
+          },
+          "time": {
+            "name": "Time"
+          },
+          "date": {
+            "name": "Date"
+          }
+        }
+      },
+      "filter": {
+        "name": "Filter change",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "filter_both": "Change both filters",
+              "filter_up": "Change filter (up)",
+              "filter_down": "Change filter (down)"
+            }
+          }
+        }
       }
     }
   },
@@ -3504,6 +2967,142 @@
         "439technician": "4.39 Technician",
         "539": "5.39",
         "539technician": "5.39 Technician"
+      }
+    },
+    "connection_type": {
+      "options": {
+        "ip": "Network (ser2net)",
+        "usb": "USB / Serial"
+      }
+    }
+  },
+  "exceptions": {
+    "cannot_connect": {
+      "message": "Cannot connect to THZ device ({error}); will retry"
+    },
+    "register_maps_missing": {
+      "message": "THZ register maps could not be loaded"
+    },
+    "no_block_readable": {
+      "message": "No register block could be read from the THZ device; will retry"
+    },
+    "entry_not_found": {
+      "message": "No THZ entry found for entry_id {entry_id}"
+    },
+    "multiple_entries": {
+      "message": "Multiple THZ config entries found. Provide 'entry_id' to target a specific device."
+    },
+    "no_device_loaded": {
+      "message": "No THZ device is loaded"
+    },
+    "max_results_invalid": {
+      "message": "max_results must be greater than 0"
+    },
+    "scan_target_required": {
+      "message": "Provide either 'pattern' or both 'start' and 'end'"
+    },
+    "invalid_scan_request": {
+      "message": "Invalid scan request: {error}"
+    },
+    "invalid_hex_command": {
+      "message": "Invalid hex command: {command} - {error}"
+    },
+    "raw_read_failed": {
+      "message": "Error reading register {command}: {error}"
+    },
+    "duration_too_short": {
+      "message": "duration_seconds must be greater than or equal to 1"
+    },
+    "interval_negative": {
+      "message": "interval_seconds must be greater than or equal to 0"
+    },
+    "block_required": {
+      "message": "block parameter is required"
+    },
+    "block_not_found": {
+      "message": "Block {block} not found in any active coordinator"
+    },
+    "backup_write_failed": {
+      "message": "Failed to write backup file: {error}"
+    },
+    "backup_not_found": {
+      "message": "Backup file {filename} not found"
+    },
+    "no_backups": {
+      "message": "No backup files found in {directory}/"
+    },
+    "backup_read_failed": {
+      "message": "Failed to read backup file {path}: {error}"
+    },
+    "fault_memory_not_supported": {
+      "message": "D1 fault memory is not supported by this device: {error}"
+    },
+    "fault_memory_read_failed": {
+      "message": "Could not read D1 fault memory: {error}"
+    },
+    "fault_memory_clear_failed": {
+      "message": "Could not clear the fault memory: {error}"
+    },
+    "fault_tracking_unavailable": {
+      "message": "Fault tracking is not available: it needs the Fault Log (pxxD1) read block on firmware 4.x/5.x"
+    },
+    "no_fault_data": {
+      "message": "No fault data available to acknowledge"
+    },
+    "confirmation_incorrect": {
+      "message": "Confirmation phrase incorrect. Expected exactly: {phrase}"
+    },
+    "diverter_block_not_polled": {
+      "message": "Cannot verify valve state: {block} is not polled"
+    },
+    "diverter_flag_missing": {
+      "message": "Cannot verify valve state: no {field} flag in the {block} register map of this firmware"
+    },
+    "diverter_block_unreadable": {
+      "message": "Cannot verify valve state: {block} could not be read"
+    },
+    "diverter_data_short": {
+      "message": "Insufficient data from {block} block"
+    },
+    "diverter_not_in_dhw": {
+      "message": "Heat pump is not in DHW mode (diverterValve bit = 0 in pxxF2). Moving valve to DHW refused — heating circuit is under pressure."
+    },
+    "diverter_in_dhw": {
+      "message": "Heat pump is in DHW mode (diverterValve bit = 1 in pxxF2). Moving valve to heating refused — DHW circuit is under pressure."
+    },
+    "diverter_command_failed": {
+      "message": "Error sending diverter valve command: {error}"
+    },
+    "button_press_failed": {
+      "message": "Unable to execute THZ button {name}"
+    },
+    "write_failed": {
+      "message": "Writing {name} failed: {error}"
+    },
+    "backup_firmware_mismatch": {
+      "message": "The backup is from firmware {backup}, the heat pump runs {device}. Parameters can differ between firmwares; turn on \"Allow other firmware\" to restore it anyway."
+    }
+  },
+  "issues": {
+    "clock_drift": {
+      "title": "The heat pump clock is off",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Set the heat pump clock",
+            "description": "The heat pump clock is off by {minutes} minute(s): it reads {device_time}, while Home Assistant has {local_time}. The time programs run on the heat pump clock.\n\nSubmit to set the heat pump clock to Home Assistant's time.",
+            "data": {
+              "auto_sync_clock": "Correct the clock automatically from now on"
+            }
+          }
+        },
+        "error": {
+          "cannot_connect": "The heat pump did not answer. Try again later.",
+          "not_confirmed": "The heat pump took the new time but reads a different one back. Try again later."
+        },
+        "abort": {
+          "not_loaded": "The heat pump is not loaded."
+        }
       }
     }
   }

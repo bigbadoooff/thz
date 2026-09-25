@@ -9,28 +9,23 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from ._typing_compat import get_runtime_data
-from .const import (
-    DEFAULT_UPDATE_INTERVAL,
-    ENTITY_ID_STYLE_DEFAULT,
-    ENTITY_VISIBILITY_DEFAULT,
-    get_write_group_for_key,
-)
+from .const import get_write_group_for_key
+from .devices import assign_subdevices
+from .runtime_data import THZConfigEntry
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from .thz_device import THZDevice
     from .register_maps.register_map_manager import RegisterMapManagerWrite
+    from .thz_device import THZDevice
 
 _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_write_platform(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddEntitiesCallback,
     entity_type: type,
     platform_type: str,
@@ -48,28 +43,23 @@ async def async_setup_write_platform(
         entity_type: The entity class to instantiate (e.g., THZNumber, THZSwitch).
         platform_type: The type filter for register entries (e.g., "number", "switch").
     """
-    entry_data = get_runtime_data(config_entry)
-    write_manager: RegisterMapManagerWrite = entry_data["write_manager"]
-    device: THZDevice = entry_data["device"]
-    device_id = entry_data["device_id"]
-    entity_id_style = entry_data.get("entity_id_style", ENTITY_ID_STYLE_DEFAULT)
-    entity_visibility = entry_data.get("entity_visibility", ENTITY_VISIBILITY_DEFAULT)
-    entity_id_prefix = entry_data.get("entity_id_prefix")
-
-    # Get write interval from config, default to DEFAULT_UPDATE_INTERVAL
-    write_interval = config_entry.data.get("write_interval", DEFAULT_UPDATE_INTERVAL)
+    entry_data = config_entry.runtime_data
+    write_manager: RegisterMapManagerWrite = entry_data.write_manager
+    device: THZDevice = entry_data.device
+    device_id = entry_data.device_id
+    entity_id_style = entry_data.entity_id_style
+    entity_visibility = entry_data.entity_visibility
+    entity_id_prefix = entry_data.entity_id_prefix
 
     # Get selected write groups (if not set, all groups are enabled)
     selected_write_groups = config_entry.data.get("selected_write_groups")
 
-    write_registers = write_manager.get_all_registers()
-    _LOGGER.debug(
-        "Loading %s platform with %d registers", platform_type, len(write_registers)
-    )
+    params = write_manager.params()
+    _LOGGER.debug("Loading %s platform with %d registers", platform_type, len(params))
 
     entities = []
-    for name, entry in write_registers.items():
-        if entry["type"] == platform_type:
+    for name, entry in params.items():
+        if entry.type == platform_type:
             # Filter by selected write groups if configured
             if selected_write_groups is not None:
                 group = get_write_group_for_key(name)
@@ -79,7 +69,7 @@ async def async_setup_write_platform(
                 "Creating %s for %s with command %s",
                 entity_type.__name__,
                 name,
-                entry["command"]
+                entry.command,
             )
 
             entity = entity_type(
@@ -87,13 +77,17 @@ async def async_setup_write_platform(
                 entry=entry,
                 device=device,
                 device_id=device_id,
-                scan_interval=write_interval,
                 entity_id_style=entity_id_style,
                 entity_visibility=entity_visibility,
                 entity_id_prefix=entity_id_prefix,
             )
+            entity._coordinators = entry_data.coordinators
+            entity._poller = entry_data.poller
             entities.append(entity)
 
-    _LOGGER.info("Created %d %s entities", len(entities), platform_type)
-    async_add_entities(entities, True)
-
+    _LOGGER.debug("Created %d %s entities", len(entities), platform_type)
+    assign_subdevices(entities, config_entry)
+    # Values arrive from the poller or the block coordinators; reading
+    # every entity before adding it would put hundreds of reads on the line
+    # at once.
+    async_add_entities(entities)

@@ -1,34 +1,43 @@
 """THZ device communication module.
 
-This module provides the THZDevice class which handles serial and TCP
-communication with Stiebel Eltron LWZ / Tecalor THZ heat pumps.
+This module provides the THZDevice class, the client that talks to
+Stiebel Eltron LWZ / Tecalor THZ heat pumps over a serial port or ser2net.
+All I/O runs on the event loop.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 import logging
-import socket
-import time
+from typing import Any, TypeVar
 
-import serial
-
-from homeassistant.core import HomeAssistant
-
-from . import const
+from . import const, protocol
+from .exceptions import (
+    DEVICE_ERRORS,
+    THZConnectionError,
+    THZGarbledAnswerError,
+    THZNotInitializedError,
+    THZNotSupportedError,
+    THZProtocolError,
+    THZWriteRejectedError,
+)
 from .register_maps.register_map_manager import (
     RegisterMapManager,
     RegisterMapManagerWrite,
 )
+from .transport import SerialTransport, TcpTransport, THZTransport
 
 _LOGGER = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
 
-class THZRegisterNotSupportedError(RuntimeError):
-    """Raised when the device reports a register is not supported (0x01 0x04 response).
-
-    This is a permanent condition for a given register on a given device firmware,
-    not a transient communication error. Callers should treat this as an unavailable
-    value rather than retrying or failing setup.
-    """
+# How long async_execute waits for the device lock before giving up, so
+# coordinators cannot queue up indefinitely when many blocks fire at once.
+_LOCK_WAIT_TIMEOUT = 20.0
+# Tries of a GET whose answer arrives damaged (THZGarbledAnswerError).
+_DECODE_ATTEMPTS = 2
+# Hard limit for async_initialize: connecting, the firmware read and the
+# cooling probe, each read with its one retry.
+_INITIALIZE_TIMEOUT = 30.0
 
 
 class THZDevice:
@@ -44,7 +53,7 @@ class THZDevice:
         read_timeout: float = const.TIMEOUT,
         firmware_override: str | None = None,
     ) -> None:
-        """Initialize basic configuration – no communication yet."""
+        """Initialize basic configuration - no communication yet."""
         self.connection = connection
         self.port = port
         self.host = host
@@ -53,46 +62,77 @@ class THZDevice:
         self.read_timeout = read_timeout
         self._firmware_override = firmware_override
         self._initialized = False
+        # Whether the last device call got through; a change is logged once
+        # (warning when the connection is lost, info when it is back).
+        self._link_ok = True
 
+        self._transport: THZTransport = (
+            TcpTransport(host, tcp_port, connect_timeout=read_timeout)
+            if connection == "ip"
+            else SerialTransport(port, baudrate)
+        )
         # Placeholders
-        self.ser: serial.Serial | socket.socket | None = None
         self._firmware_version: str | None = None
         self.has_cooling: bool = True
         self.register_map_manager: RegisterMapManager | None = None
         self.write_register_map_manager: RegisterMapManagerWrite | None = None
 
-        # Thread lock for parallel access
+        # Serialises device access across coroutines (see async_execute).
         self.lock = asyncio.Lock()
-        self._last_access = 0
-        self._min_interval = 0.1  # minimum time between reads in seconds
+        # Whether the current exchange already sent its telegram.
+        self._request_sent = False
+        # Set by close(): a call still running must not open a new connection.
+        self._closed = False
 
-        # ---------------------------------------------------------------------
+    # --- Protocol (protocol.py), kept as attributes for callers and tests
+    # that use them through the device.
 
-    async def async_initialize(self, hass: HomeAssistant) -> None:
-        """Open connection and initialize firmware-dependent data structures."""
+    thz_checksum = staticmethod(protocol.checksum)
+    escape = staticmethod(protocol.escape)
+    unescape = staticmethod(protocol.unescape)
+    construct_telegram = staticmethod(protocol.construct_telegram)
+    decode_response = staticmethod(protocol.decode_response)
+    _frame_complete = staticmethod(protocol.frame_complete)
+    _check_set_answer = staticmethod(protocol.check_set_answer)
+
+    async def _connect(self) -> None:
+        """Open the serial port or the ser2net TCP connection."""
+        await self._transport.connect()
+
+    def _force_close(self) -> None:
+        """Close without raising; the next call reconnects."""
+        self._transport.close()
+
+    async def async_initialize(self) -> None:
+        """Connect, read the firmware version and load its register maps.
+
+        Runs under the device lock and a hard timeout like every device
+        call. A failure closes the connection; it is not logged as a lost
+        connection, because none was established yet (setup reports it).
+        """
         _LOGGER.debug("Initializing THZ device (%s)", self.connection)
-
-        # Open connection
-        if self.connection == "usb":
-            self._connect_serial()
-        elif self.connection == "ip":
-            self._connect_tcp()
-        else:
+        if self.connection not in ("usb", "ip"):
             raise ValueError(f"Unknown connection type: {self.connection}")
 
-        # Read firmware (runs synchronously in executor)
-        self._firmware_version = await hass.async_add_executor_job(
-            self.read_firmware_version
+        self._closed = False
+        await self._async_call(
+            self._initialize, (), _INITIALIZE_TIMEOUT, note_link=False
         )
-        _LOGGER.info("Firmware version detected: %s", self._firmware_version)
 
-        # Load firmware-specific register maps
-        if self._firmware_version is None:
-            raise RuntimeError("Firmware version could not be determined")
+    async def _initialize(self) -> None:
+        """Do the work of async_initialize; the caller holds the lock."""
+        await self._connect()
+        self._firmware_version = await self.read_firmware_version()
+        if not self._firmware_version:
+            # Never guess a profile: an unanswered FD request would
+            # otherwise fall through to the 4.39 default maps, including
+            # their write commands.
+            raise THZConnectionError("Firmware version could not be read")
+        _LOGGER.debug("Firmware version detected: %s", self._firmware_version)
 
         effective_firmware = self._resolve_effective_firmware()
         if effective_firmware != self._firmware_version:
-            _LOGGER.info(
+            _LOGGER.debug(
                 "Firmware profile overridden: detected %s, forcing %s",
                 self._firmware_version,
                 effective_firmware,
@@ -106,11 +146,9 @@ class THZDevice:
         # since that's what actually determines whether 539 cooling maps load.
         fw_int = int(effective_firmware) if effective_firmware.isdigit() else 0
         if fw_int >= 500:
-            self.has_cooling = await hass.async_add_executor_job(
-                self._probe_cooling_support
-            )
+            self.has_cooling = await self._probe_cooling_support()
             if not self.has_cooling:
-                _LOGGER.info(
+                _LOGGER.debug(
                     "Cooling not supported on this device; 539 cooling maps excluded"
                 )
 
@@ -140,158 +178,48 @@ class THZDevice:
         ):
             return self._firmware_override
         if self._firmware_version is None:
-            raise RuntimeError("Device not initialized or firmware version unknown")
+            raise THZNotInitializedError(
+                "Device not initialized or firmware version unknown"
+            )
         return self._firmware_version
 
-    def _connect_serial(self):
-        """Open the USB/Serial connection."""
-        _LOGGER.debug(
-            "Opening serial connection: %s @ %s baud", self.port, self.baudrate
-        )
-        self.ser = serial.Serial(
-            self.port,
-            baudrate=self.baudrate,
-            timeout=self.read_timeout,
-        )
-
-    def _connect_tcp(self):
-        """Connect to ser2net (TCP/IP) with keepalive enabled.
-
-        Enables TCP keepalive to prevent connection timeouts when using ser2net.
-        This is critical for long-running connections that may be idle between polls.
-        """
-        _LOGGER.debug("Opening TCP connection: %s:%s", self.host, self.tcp_port)
-        self.ser = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.ser.settimeout(self.read_timeout)
-
-        # Enable TCP keepalive to prevent connection timeout
-        # This is essential for ser2net connections that may timeout after inactivity
-        self.ser.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-
-        # Configure keepalive parameters (Linux-specific but safe on other platforms)
-        # These settings ensure the connection stays alive even during long idle periods
+    async def _reconnect(self) -> None:
+        """Close the connection and open it again (not after close())."""
+        if self._closed:
+            raise THZConnectionError("Device closed")
+        _LOGGER.debug("Reconnecting")
+        self._force_close()
         try:
-            # Start sending keepalive probes after 60 seconds of inactivity
-            if hasattr(socket, 'TCP_KEEPIDLE'):
-                self.ser.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-            # Send keepalive probes every 10 seconds
-            if hasattr(socket, 'TCP_KEEPINTVL'):
-                self.ser.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
-            # Close connection after 6 failed probes (60 seconds total)
-            if hasattr(socket, 'TCP_KEEPCNT'):
-                self.ser.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6)
-            _LOGGER.debug("TCP keepalive enabled with idle=60s, interval=10s, count=6")
-        except (OSError, AttributeError) as e:
-            # Keepalive parameters may not be available on all platforms
-            _LOGGER.warning("Could not set TCP keepalive parameters: %s", e)
-
-        self.ser.connect((self.host, self.tcp_port))
-        _LOGGER.info("TCP connection established with keepalive enabled")
-
-    def _is_connection_alive(self) -> bool:
-        """Check if the connection is still alive.
-
-        Uses multiple methods to verify connection health:
-        1. Check if socket/serial file descriptor is valid
-        2. For TCP: Try MSG_PEEK to detect closed connections
-        3. For serial: Check is_open status
-
-        Returns:
-            bool: True if connection is alive, False otherwise
-        """
-        if self.ser is None:
-            return False
-
-        if self.connection == "ip":
-            try:
-                # Check if socket is still valid
-                if self.ser.fileno() == -1:
-                    return False
-
-                # Save original timeout to restore after the check.
-                original_timeout = self.ser.gettimeout()  # type: ignore[union-attr]
-
-                # Try a quick peek without blocking to detect closed connections
-                # This is a best-effort check; MSG_PEEK may not work on all platforms
-                self.ser.setblocking(False)  # type: ignore[union-attr]
-                try:
-                    # recv with MSG_PEEK doesn't remove data from buffer
-                    # Empty return on non-blocking socket just means no data available
-                    self.ser.recv(1, socket.MSG_PEEK)  # type: ignore[union-attr]
-                except BlockingIOError:
-                    # No data available but connection is alive
-                    pass
-                except (OSError, socket.error):
-                    # Connection is broken
-                    return False
-                finally:
-                    # Always restore the original timeout
-                    try:
-                        self.ser.settimeout(original_timeout)  # type: ignore[union-attr]
-                    except (OSError, socket.error):
-                        # Socket may be in bad state, ignore
-                        pass
-
-                return True
-            except (OSError, socket.error, AttributeError):
-                return False
-
-        # Serial connection
-        try:
-            return self.ser.is_open  # type: ignore[union-attr]
-        except AttributeError:
-            return False
-
-    def _reconnect(self):
-        """Attempt to reconnect if connection was lost."""
-        _LOGGER.warning("Attempting to reconnect...")
-        try:
-            if self.ser is not None:
-                try:
-                    self.ser.close()
-                except OSError:
-                    pass
-
-            if self.connection == "usb":
-                self._connect_serial()
-            elif self.connection == "ip":
-                self._connect_tcp()
-
-            _LOGGER.info("Reconnection successful")
-        except OSError as e:
-            _LOGGER.exception("Reconnection failed: %s", e)
+            await self._connect()
+        except THZConnectionError as e:
+            _LOGGER.debug("Reconnection failed: %s", e)
             raise
+        _LOGGER.debug("Reconnected")
 
-    def _do_handshake_1(self, timeout: float) -> None:
+    async def _do_handshake_1(self) -> None:
         """Perform handshake step 1: send 0x02 and expect 0x10.
 
-        Args:
-            timeout: Read timeout in seconds.
-
         Raises:
-            RuntimeError: If the device response is not 0x10.
+            THZProtocolError: If the device response is not 0x10.
         """
-        self._write_bytes(const.STARTOFTEXT)
-        response = self._read_exact(1, timeout)
+        await self._transport.write(const.STARTOFTEXT)
+        response = await self._read_exact(1, self.read_timeout)
         if response != const.DATALINKESCAPE:
             resp_hex = response.hex() if response else "no data"
             error_msg = f"Handshake 1 failed, received: {resp_hex}"
-            _LOGGER.error(error_msg)
-            raise RuntimeError(error_msg)
+            _LOGGER.debug(error_msg)
+            raise THZProtocolError(error_msg)
 
-    def _do_handshake_2(self, timeout: float) -> None:
+    async def _do_handshake_2(self) -> None:
         """Perform handshake step 2: read and validate 0x10 0x02.
 
         Handles the firmware quirk where the device may send 0x10 and 0x02
         separately (with a short delay for firmware 2.x).
 
-        Args:
-            timeout: Read timeout in seconds.
-
         Raises:
-            RuntimeError: If the combined two-byte response is not 0x10 0x02.
+            THZProtocolError: If the combined two-byte response is not 0x10 0x02.
         """
-        response = self._read_exact(2, timeout)
+        response = await self._read_exact(2, self.read_timeout)
 
         if response == const.DATALINKESCAPE:
             # Device sent only 0x10 so far; wait for the trailing 0x02
@@ -299,16 +227,15 @@ class THZDevice:
             fw_ver = self._firmware_version
             if fw_ver and fw_ver.startswith("2"):
                 # Add delay for firmware 2.x as per Perl module
-                # time.sleep() is used because this runs in executor (blocking)
-                time.sleep(0.005)
-            second_byte = self._read_exact(1, timeout)
+                await asyncio.sleep(0.005)
+            second_byte = await self._read_exact(1, self.read_timeout)
             if second_byte == const.STARTOFTEXT:
                 response = const.DATALINKESCAPE + const.STARTOFTEXT
             else:
                 byte_hex = second_byte.hex() if second_byte else "no data"
                 error_msg = f"Handshake 2 failed: received 0x10 then {byte_hex}"
-                _LOGGER.error(error_msg)
-                raise RuntimeError(error_msg)
+                _LOGGER.debug(error_msg)
+                raise THZProtocolError(error_msg)
         elif response == const.STARTOFTEXT:
             # Sometimes device sends just 0x02 (as per Perl code line 1525)
             _LOGGER.debug("Received only 0x02 as response")
@@ -317,58 +244,44 @@ class THZDevice:
         if response != const.DATALINKESCAPE + const.STARTOFTEXT:
             resp_hex = response.hex() if response else "no data"
             error_msg = f"Handshake 2 failed, received: {resp_hex}"
-            _LOGGER.error(error_msg)
-            raise RuntimeError(error_msg)
+            _LOGGER.debug(error_msg)
+            raise THZProtocolError(error_msg)
 
-    def _receive_data_telegram(self, timeout: float) -> bytes:
-        """Send confirmation and read data telegram until 0x10 0x03 terminator.
-
-        Args:
-            timeout: Read timeout in seconds.
+    async def _receive_data_telegram(self) -> bytes:
+        """Send confirmation and read the answer until its 0x10 0x03 terminator.
 
         Returns:
-            The raw data telegram bytes (including the 0x10 0x03 terminator).
+            The raw data telegram bytes (including the 0x10 0x03 terminator),
+            or a single NAK byte.
 
         Raises:
-            RuntimeError: If no valid data telegram is received within timeout.
+            THZProtocolError: If no valid data telegram is received within timeout.
         """
-        self._write_bytes(const.DATALINKESCAPE)
+        await self._transport.write(const.DATALINKESCAPE)
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.read_timeout
         data = bytearray()
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            chunk = self._read_available()
-            if chunk:
-                data.extend(chunk)
-                if (
-                    len(data) >= 8
-                    and data[-2:] == const.DATALINKESCAPE + const.ENDOFTEXT
-                ):
-                    break
-            else:
-                # Avoid busy-waiting when no data is currently available
-                time.sleep(0.01)
-
-        if not (
-            len(data) >= 8
-            and data[-2:] == const.DATALINKESCAPE + const.ENDOFTEXT
-        ):
-            error_msg = (
-                "No valid response received after data request - "
-                "timeout or incomplete data"
-            )
-            _LOGGER.error(error_msg)
-            raise RuntimeError(error_msg)
+        while not (self._frame_complete(data) or data == const.NAK):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                error_msg = (
+                    "No valid response received after data request - "
+                    "timeout or incomplete data"
+                )
+                _LOGGER.debug(error_msg)
+                raise THZProtocolError(error_msg)
+            data.extend(await self._transport.read(remaining))
 
         return bytes(data)
 
-    def _exchange_once(
+    async def _exchange_once(
         self, telegram: bytes, get_or_set: str, attempt: int, max_retries: int
     ) -> bytes:
         """Perform one complete protocol exchange attempt.
 
-        Checks connection health, runs both handshake steps, optionally reads
-        the data telegram, and sends the closing byte.
+        Checks connection health, runs both handshake steps, reads the
+        device's answer, and sends the closing byte.
 
         Args:
             telegram: Encoded telegram bytes to send.
@@ -380,400 +293,207 @@ class THZDevice:
             Response bytes (empty for set operations).
 
         Raises:
-            ConnectionError: If the underlying connection is broken.
-            RuntimeError: If a protocol/handshake error occurs.
+            THZConnectionError: If the underlying connection is broken.
+            THZProtocolError: If a protocol/handshake error occurs.
         """
-        timeout = self.read_timeout
-
-        if self._initialized and not self._is_connection_alive():
-            _LOGGER.warning(
-                "Connection not alive, attempting reconnect (attempt %d/%d)",
-                attempt + 1, max_retries + 1,
+        if self._initialized and not self._transport.is_alive():
+            _LOGGER.debug(
+                "Connection not alive, reconnecting (attempt %d/%d)",
+                attempt + 1,
+                max_retries + 1,
             )
-            self._reconnect()
+            await self._reconnect()
 
         # Flush stale bytes before handshake — boot-up sequences from the
         # heatpump or leftover bytes from a previous failed attempt would
         # otherwise be read as the 0x10 response to our 0x02 STX byte.
-        self._reset_input_buffer()
+        await self._transport.reset_input_buffer()
 
-        self._do_handshake_1(timeout)
+        await self._do_handshake_1()
 
-        self._reset_input_buffer()
-        self._write_bytes(telegram)
+        await self._transport.reset_input_buffer()
+        await self._transport.write(telegram)
+        self._request_sent = True
 
-        self._do_handshake_2(timeout)
+        await self._do_handshake_2()
 
-        data = self._receive_data_telegram(timeout) if get_or_set == "get" else b""
+        if get_or_set == "get":
+            data = await self._receive_data_telegram()
+            if data == const.NAK:
+                raise THZProtocolError("Device answered the request with NAK")
+        else:
+            # Like FHEM's THZ_Get_Comunication, read the device's answer to a
+            # SET too and require its acknowledgement (see _check_set_answer).
+            answer = await self._receive_data_telegram()
+            self._check_set_answer(answer)
+            data = b""
 
-        self._write_bytes(const.STARTOFTEXT)
+        await self._transport.write(const.STARTOFTEXT)
         return data
 
-    def send_request(self, telegram: bytes, get_or_set: str) -> bytes:
-        """Send request via USB or TCP, receive response.
-
-        Automatically reconnects if connection is lost.
+    async def send_request(self, telegram: bytes, get_or_set: str) -> bytes:
+        """Send a request and receive the response, reconnecting once if needed.
 
         Raises:
-            ConnectionError: If connection fails and reconnection is unsuccessful.
-            RuntimeError: If device communication fails (handshake, timeout,
+            THZConnectionError: If connection fails and reconnection is unsuccessful.
+            THZProtocolError: If device communication fails (handshake, timeout,
                 invalid response).
         """
         max_retries = 1  # Allow one retry on connection error
-        last_error: Exception | None = None
 
         for attempt in range(max_retries + 1):
+            self._request_sent = False
             try:
-                return self._exchange_once(telegram, get_or_set, attempt, max_retries)
-
-            except ConnectionError as e:
-                last_error = e
-                _LOGGER.exception(
-                    "Connection error in send_request (attempt %d/%d): %s",
-                    attempt + 1, max_retries + 1, e,
+                return await self._exchange_once(
+                    telegram, get_or_set, attempt, max_retries
                 )
-                if attempt < max_retries:
-                    try:
-                        self._reconnect()
-                        continue
-                    except OSError as reconnect_error:
-                        _LOGGER.exception("Reconnect failed: %s", reconnect_error)
-                raise ConnectionError(
-                    f"Connection failed after {max_retries + 1} attempts: {e}"
-                ) from e
 
-            except THZRegisterNotSupportedError:
-                raise  # legitimate device response — no reconnect
+            except (THZNotSupportedError, THZWriteRejectedError):
+                raise  # legitimate device response — no reconnect, no retry
 
-            except RuntimeError as e:
-                last_error = e
-                _LOGGER.exception("Protocol error in send_request: %s", e)
-                if attempt < max_retries:
+            except (THZConnectionError, THZProtocolError) as e:
+                _LOGGER.debug(
+                    "%s in send_request (attempt %d/%d): %s",
+                    type(e).__name__,
+                    attempt + 1,
+                    max_retries + 1,
+                    e,
+                )
+                if attempt < max_retries and self._may_retry(get_or_set):
                     try:
-                        self._reconnect()
+                        await self._reconnect()
                         continue
-                    except OSError as reconnect_error:
-                        _LOGGER.exception("Reconnect failed: %s", reconnect_error)
+                    except THZConnectionError as reconnect_error:
+                        _LOGGER.debug("Reconnect failed: %s", reconnect_error)
+                if isinstance(e, THZConnectionError):
+                    raise THZConnectionError(
+                        f"Connection failed after {attempt + 1} attempts: {e}"
+                    ) from e
                 raise
 
-            except Exception as e:  # noqa: BLE001
-                last_error = e
-                _LOGGER.exception("Unexpected error in send_request: %s", e)
-                raise RuntimeError(f"Device communication failed: {e}") from e
+        # Every iteration returns, raises or retries; the last never retries.
+        raise THZProtocolError("send_request failed without specific error")
 
-        # Should not reach here, but just in case
-        if last_error:
-            raise last_error
-        raise RuntimeError("send_request failed without specific error")
+    def _may_retry(self, get_or_set: str) -> bool:
+        """Return True if a failed exchange may be repeated.
 
-    # Helper methods
-    def _write_bytes(self, data: bytes):
-        """Send bytes depending on connection type.
-
-        Raises:
-            ConnectionError: If the connection is closed or broken
+        A GET is always safe to repeat. A SET is only repeated if it failed
+        before the telegram went out; once sent, the device may already have
+        applied it, and callers such as the D1 fault-memory clear rely on a
+        write being sent at most once.
         """
-        try:
-            # self.connection is the authoritative discriminator (set once in
-            # __init__ and never mutated); mypy can't narrow self.ser's union
-            # type from it, so these accesses need an explicit ignore.
-            # self.ser turning None mid-call is a real, accepted race handled
-            # by the AttributeError clause below.
-            if self.connection == "ip":
-                self.ser.send(data)  # type: ignore[union-attr]
-            else:
-                self.ser.write(data)  # type: ignore[union-attr]
-                self.ser.flush()  # type: ignore[union-attr]
-        except (OSError, socket.error, BrokenPipeError) as e:
-            # Connection reset, broken pipe, or other socket/serial errors
-            _LOGGER.exception("Connection error during write: %s", e)
-            raise ConnectionError(f"Failed to write to connection: {e}") from e
-        except (ValueError, AttributeError) as e:
-            # Raised by select.select() when the fd is closed mid-write (pyserial sets
-            # fd=None on close, so fileno() returns None, which is not an int).
-            # Also catches AttributeError if self.ser is set to None by _force_close()
-            # between the check above and the actual send/write call.
-            raise ConnectionError(f"Connection closed during write: {e}") from e
+        if get_or_set == "get" or not self._request_sent:
+            return True
+        _LOGGER.warning(
+            "Not repeating a SET that was already sent; the device may or "
+            "may not have applied it"
+        )
+        return False
 
-    def _read_exact(self, size: int, timeout: float) -> bytes:
-        """Read exactly n bytes, regardless of USB or TCP."""
-        end_time = time.time() + timeout
+    async def _read_exact(self, size: int, max_wait: float) -> bytes:
+        """Read ``size`` bytes, or fewer if ``max_wait`` seconds run out first."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
         buf = bytearray()
-        while len(buf) < size and time.time() < end_time:
-            chunk = self._read_available()
-            if chunk:
-                buf.extend(chunk)
-            else:
-                time.sleep(0.005)
+        while len(buf) < size:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            buf.extend(await self._transport.read(remaining))
         return bytes(buf)
-
-    def _read_available(self) -> bytes:
-        """Read available bytes.
-
-        Raises:
-            ConnectionError: If the connection is closed or broken
-        """
-        # self.connection is the authoritative discriminator (set once in
-        # __init__ and never mutated); mypy can't narrow self.ser's union
-        # type from it, so these accesses need an explicit ignore.
-        # self.ser turning None mid-call is a real, accepted race handled by
-        # the AttributeError clauses below.
-        if self.ser is None:
-            return b""
-
-        if self.connection == "ip":
-            try:
-                # Save original timeout to restore after reading
-                original_timeout = self.ser.gettimeout()  # type: ignore[union-attr]
-                self.ser.setblocking(False)  # type: ignore[union-attr]
-                data = self.ser.recv(1024)  # type: ignore[union-attr]
-                if not data and self.ser.fileno() == -1:
-                    # Socket is closed
-                    raise ConnectionError("TCP socket connection closed")
-                return data
-            except BlockingIOError:
-                return b""
-            except (OSError, socket.error) as e:
-                # Connection reset, broken pipe, or other socket errors
-                _LOGGER.exception("TCP socket error during read: %s", e)
-                raise ConnectionError(f"TCP connection error: {e}") from e
-            except (ValueError, AttributeError) as e:
-                # select.select() raises ValueError when the socket fd is closed
-                # (fileno() returns None after close); AttributeError if self.ser
-                # becomes None between the check above and the recv call.
-                raise ConnectionError(f"Connection closed during read: {e}") from e
-            finally:
-                # Always restore the original timeout. UnboundLocalError covers
-                # the case where gettimeout() itself raised above, so
-                # original_timeout was never assigned.
-                try:
-                    self.ser.settimeout(original_timeout)  # type: ignore[union-attr]
-                except (OSError, socket.error, AttributeError, UnboundLocalError):
-                    # Socket may be in bad state or already None, ignore
-                    pass
-
-        # Serial connection
-        try:
-            waiting = getattr(self.ser, "in_waiting", 0)
-            if waiting > 0:
-                return self.ser.read(waiting)  # type: ignore[union-attr]
-            return b""
-        except (OSError, serial.SerialException) as e:
-            raise ConnectionError(f"Serial read error: {e}") from e
-        except (ValueError, AttributeError) as e:
-            # pyserial's select.select() raises ValueError when the port fd
-            # is None (set by close()); AttributeError if self.ser is None.
-            raise ConnectionError(
-                f"Connection closed during serial read: {e}"
-            ) from e
-
-    def _reset_input_buffer(self):
-        """Delete any existing input buffer.
-
-        TCP sockets do not have an input buffer to reset, so this is only
-        relevant for serial connections.
-        """
-        if self.ser is not None and hasattr(self.ser, "reset_input_buffer"):
-            try:
-                self.ser.reset_input_buffer()
-            except AttributeError:
-                pass
 
     async def async_execute(
         self,
-        hass: HomeAssistant,
-        fn,
-        *args,
-        timeout: float = 8.0,
-    ):
-        """Execute a blocking device function with the lock held and a hard timeout.
+        fn: Callable[..., Awaitable[_T]],
+        *args: Any,
+        timeout: float = 8.0,  # noqa: ASYNC109 - bounds the whole device call
+    ) -> _T:
+        """Run the device call ``fn(*args)`` with the lock held and a hard timeout.
 
-        Acquires the device lock (with a 20-second cap so coordinators cannot
-        queue up indefinitely when many blocks fire simultaneously), then runs
-        ``fn(*args)`` in a thread-pool executor with a ``timeout``-second
-        deadline.
+        Every device access goes through here, so only one exchange is on
+        the line at a time. The lock wait is capped at 20 seconds; on
+        timeout the call is cancelled and ``THZConnectionError`` raised.
 
-        Two complementary timeout mechanisms are used:
-
-        1. ``asyncio.wait_for`` — cancels a *pending* (not-yet-started) executor
-           future immediately, raising ``asyncio.TimeoutError``.
-        2. ``call_later`` deadline — closes the serial port from the event loop
-           at exactly ``timeout`` seconds.  This interrupts a *running* thread's
-           blocking I/O.  In Python ≥ 3.12 ``asyncio.wait_for`` does not raise
-           ``TimeoutError`` when the future is already running; without this
-           second mechanism the thread could reconnect and succeed silently past
-           the deadline.
-
-        On *any* failure ``_force_close`` is called so ``self.ser`` is
-        guaranteed to be ``None`` on exit, triggering a fresh ``_reconnect()``
-        on the next call.
+        On any failure except a "register not supported" answer the
+        connection is closed, so the next call starts on a fresh one.
         """
-        # Prevent unbounded queuing: if the lock cannot be acquired within
-        # 20 seconds the coordinator gives up and retries at its next interval.
-        _LOCK_WAIT_TIMEOUT = 20.0
+        return await self._async_call(fn, args, timeout, note_link=True)
+
+    async def _async_call(
+        self,
+        fn: Callable[..., Awaitable[_T]],
+        args: tuple[Any, ...],
+        timeout: float,  # noqa: ASYNC109 - bounds the whole device call
+        *,
+        note_link: bool,
+    ) -> _T:
+        """Run ``fn(*args)`` as async_execute describes.
+
+        ``note_link`` records whether the heat pump answered (see
+        _note_link); async_initialize skips that.
+        """
+        note = self._note_link if note_link else _ignore_link
         try:
-            await asyncio.wait_for(self.lock.acquire(), timeout=_LOCK_WAIT_TIMEOUT)
-        except asyncio.TimeoutError:
-            raise ConnectionError(
+            async with asyncio.timeout(_LOCK_WAIT_TIMEOUT):
+                await self.lock.acquire()
+        except TimeoutError:
+            raise THZConnectionError(
                 f"Device busy: could not acquire lock within {_LOCK_WAIT_TIMEOUT:.0f}s"
             ) from None
 
-        # Hard deadline: close the connection at timeout seconds so a running
-        # thread cannot silently hold the port past the deadline.
-        loop = asyncio.get_running_loop()
-        _timed_out = False
-
-        def _deadline_close() -> None:
-            nonlocal _timed_out
-            _timed_out = True
-            self._force_close()
-
-        deadline = loop.call_later(timeout, _deadline_close)
         try:
-            result = await asyncio.wait_for(
-                hass.async_add_executor_job(fn, *args),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            # Future was pending (never ran); our call_later may also have fired.
-            _LOGGER.exception(
-                "Device call timed out after %.1fs; closing connection", timeout
-            )
+            async with asyncio.timeout(timeout):
+                result = await fn(*args)
+        except TimeoutError:
             self._force_close()
-            raise ConnectionError(
-                f"Device communication timed out after {timeout}s"
-            ) from None
-        except THZRegisterNotSupportedError:
-            raise  # device said "not supported" — connection is fine, don't close it
-        except BaseException:
-            self._force_close()
+            err = THZConnectionError(f"Device communication timed out after {timeout}s")
+            note(err)
+            raise err from None
+        except THZNotSupportedError:
+            # The device said "not supported": the connection is fine, keep it.
+            note(None)
             raise
-        else:
-            if _timed_out:
-                # call_later fired and force-closed the connection, but the
-                # thread had already reconnected and succeeded.  The data is
-                # valid; close the now-stale reconnected connection so the next
-                # call starts fresh.
-                _LOGGER.warning(
-                    "Device call exceeded %.1fs deadline but thread reconnected "
-                    "and succeeded; connection reset for next call",
-                    timeout,
-                )
-                self._force_close()
-            return result
+        except BaseException as err:
+            self._force_close()
+            if isinstance(err, THZWriteRejectedError):
+                note(None)  # rejected, but the device answered
+            elif isinstance(err, DEVICE_ERRORS):
+                note(err)
+            raise
         finally:
-            deadline.cancel()
             self.lock.release()
+        note(None)
+        return result
 
-    def close(self):
-        """Close the connection."""
-        if self.ser is not None:
-            self.ser.close()
+    @property
+    def link_ok(self) -> bool:
+        """Return whether the last device call got through."""
+        return self._link_ok
 
-    def _force_close(self) -> None:
-        """Close without raising; sets ser=None so the next call reconnects."""
-        if self.ser is not None:
-            try:
-                self.ser.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self.ser = None
+    def _note_link(self, err: BaseException | None) -> None:
+        """Log a lost or restored connection once per change."""
+        if err is None:
+            if not self._link_ok:
+                self._link_ok = True
+                _LOGGER.info("The heat pump answers again")
+            return
+        if self._link_ok:
+            self._link_ok = False
+            _LOGGER.warning("The heat pump does not answer: %s", err)
+        else:
+            _LOGGER.debug("Heat pump still unreachable: %s", err)
 
-    def thz_checksum(self, data: bytes) -> bytes:
-        """Calculate THZ checksum for given data."""
-        checksum = sum(b for i, b in enumerate(data) if i != 2)
-        checksum = checksum % 256
-        return bytes([checksum])
+    def close(self) -> None:
+        """Close the connection for good; safe to call repeatedly, never raises.
 
-    def unescape(self, data: bytes) -> bytes:
-        """Remove escape sequences from data."""
-        # 0x10 0x10 -> 0x10
-        data = data.replace(
-            const.DATALINKESCAPE + const.DATALINKESCAPE, const.DATALINKESCAPE
-        )
-        # 0x2B 0x18 -> 0x2B
-        return data.replace(b"\x2b\x18", b"\x2b")
-
-    def escape(self, data: bytes) -> bytes:
-        """Add escape sequences to data before sending.
-
-        According to the protocol (from FHEM THZ module):
-        - Each 0x10 byte must be escaped as 0x10 0x10
-        - Each 0x2B byte must be escaped as 0x2B 0x18
-
-        The order of escaping (0x10 first, then 0x2B) matches the FHEM implementation
-        and is safe because these escape sequences don't interfere with each other.
-
-        Args:
-            data: Raw bytes to escape
-
-        Returns:
-            Escaped bytes ready to send
+        A call still running (e.g. a coordinator refresh during unload) then
+        fails instead of reconnecting, so the closed device cannot hold the
+        port or the ser2net connection a reloaded entry needs.
         """
-        # 0x10 -> 0x10 0x10 (matches Perl line 1764)
-        escape = const.DATALINKESCAPE
-        data = data.replace(escape, escape + escape)
-        # 0x2B -> 0x2B 0x18 (matches Perl line 1768)
-        return data.replace(b"\x2b", b"\x2b\x18")
+        self._closed = True
+        self._force_close()
 
-    def decode_response(self, data: bytes) -> bytes | None:
-        """Decode the response from the THZ device.
-
-        Checks header, CRC, and performs unescaping.
-        """
-        try:
-            if len(data) < 6:
-                _LOGGER.error("Response too short: %s", data.hex())
-                return None
-
-            data = self.unescape(data)
-
-            # Header is the first 2 bytes
-            header = data[0:2]
-            if header in (b"\x01\x80", b"\x01\x00"):
-                # Normal response b'\x01\x80' for "set" commands, b'\x01\x00' for "get"
-                # CRC is byte 2 (index 2)
-                crc = data[2]
-                # Payload = between byte 3 and last 2 bytes (ETX)
-                payload = data[3:-2]
-                # Check CRC
-                # For CRC calculation: everything except CRC and ETX (last 2 bytes)
-                # Assemble hex string for checking
-                check_data = data[:2] + b"\x00" + payload
-                checksum_bytes = self.thz_checksum(check_data)
-                calc_crc = checksum_bytes[0]
-                if calc_crc != crc:
-                    _LOGGER.error(
-                        "CRC error in response. Expected %02X, calculated %02X",
-                        crc,
-                        calc_crc,
-                    )
-                    return None
-
-                return checksum_bytes + payload
-
-            if header == b"\x01\x01":
-                _LOGGER.error("Timing issue from device")
-                return None
-            if header == b"\x01\x02":
-                _LOGGER.error("CRC error in request")
-                return None
-            if header == b"\x01\x03":
-                _LOGGER.error("Unknown command")
-                return None
-            if header == b"\x01\x04":
-                raise THZRegisterNotSupportedError(
-                    "Register not supported by device firmware"
-                )
-            _LOGGER.error("Unknown response: %s", data.hex())
-            return None
-        except THZRegisterNotSupportedError:
-            raise  # propagate — not a decode error, not a connection failure
-        except Exception as e:  # noqa: BLE001
-            _LOGGER.exception("Error decoding response: %s", e)
-            return None
-
-    def read_write_register(
+    async def read_write_register(
         self,
         addr_bytes: bytes,
         get_or_set: str = "get",
@@ -782,51 +502,30 @@ class THZDevice:
         """Reads or writes a register from/to the THZ device.
 
         Raises:
-            ConnectionError: If connection fails
-            RuntimeError: If device communication fails
-            THZRegisterNotSupportedError: If the device reports the register is
+            THZConnectionError: If connection fails
+            THZProtocolError: If device communication fails
+            THZNotSupportedError: If the device reports the register is
                 not supported
         """
-        header = b"\x01\x00" if get_or_set == "get" else b"\x01\x80"
-        # Standard Header für "get" und "set"
-        footer = const.DATALINKESCAPE + const.ENDOFTEXT  # Standard Footer
+        telegram = protocol.build_telegram(get_or_set, addr_bytes + payload_to_deliver)
+        if get_or_set != "get":
+            await self.send_request(telegram, get_or_set)
+            return b""
+        # A damaged answer (THZGarbledAnswerError) is a transient line
+        # problem: a GET is asked once more. The exchange itself completed,
+        # so the line is in step for the next one.
+        attempt = 1
+        while True:
+            raw_response = await self.send_request(telegram, get_or_set)
+            try:
+                return protocol.decode_answer(raw_response)
+            except THZGarbledAnswerError as err:
+                if attempt >= _DECODE_ATTEMPTS:
+                    raise
+                _LOGGER.debug("Asking %s again: %s", addr_bytes.hex(), err)
+                attempt += 1
 
-        checksum = self.thz_checksum(header + b"\x00" + addr_bytes + payload_to_deliver)
-        # b'\x00' = Platzhalter für die Checksumme
-        telegram = self.construct_telegram(
-            addr_bytes + payload_to_deliver, header, footer, checksum
-        )
-        raw_response = self.send_request(telegram, get_or_set)
-        if get_or_set == "get":
-            decoded = self.decode_response(raw_response)
-            if decoded is None:
-                raise RuntimeError("Failed to decode device response")
-            return decoded
-
-        return b""
-
-    def construct_telegram(
-        self, addr_bytes: bytes, header: bytes, footer: bytes, checksum: bytes
-    ) -> bytes:
-        r"""Constructs a telegram for the THZ device based on the given address bytes.
-
-        Args:
-            addr_bytes: Address bytes including command and optional payload
-                (e.g. b'\xfb' or b'\x0a\x01\x1f')
-            header: Header bytes (e.g. b'\x01\x00' or b'\x01\x80')
-            footer: Footer bytes (e.g. b'\x10\x03')
-            checksum: Checksum bytes (e.g. b'\x5a')
-
-        Returns:
-            telegram ready to send.
-        """
-        # Escape the checksum + command (+ payload) bytes according to the protocol
-        # (0x10 -> 0x10 0x10, 0x2B -> 0x2B 0x18)
-        # This matches the FHEM THZ module's THZ_encodecommand() function behavior
-        escaped_data = self.escape(checksum + addr_bytes)
-        return header + escaped_data + footer
-
-    def read_firmware_version(self) -> str:
+    async def read_firmware_version(self) -> str:
         """Reads the firmware version from the THZ device.
 
         - Address (Register): 0xFD
@@ -835,20 +534,18 @@ class THZDevice:
         - Interpreted as: unsigned big-endian integer
         """
         try:
-            value_raw = self.read_value(b"\xfd", "get", 2, 2)
+            value_raw = await self.read_value(b"\xfd", "get", 2, 2)
             if value_raw is None:
-                _LOGGER.error(
-                    "Firmware-Version konnte nicht gelesen werden: Keine Antwort"
-                )
+                _LOGGER.error("Could not read firmware version: no response")
                 return ""
             firmware_version = int.from_bytes(value_raw, byteorder="big", signed=False)
-            _LOGGER.debug("Firmware-Version gelesen: %s", firmware_version)
+            _LOGGER.debug("Firmware version read: %s", firmware_version)
             return str(firmware_version)
-        except (OSError, RuntimeError) as e:
-            _LOGGER.exception("Firmware-Version konnte nicht gelesen werden: %s", e)
+        except DEVICE_ERRORS as e:
+            _LOGGER.warning("Could not read firmware version: %s", e)
             return ""
 
-    def _probe_cooling_support(self) -> bool:
+    async def _probe_cooling_support(self) -> bool:
         """Probe whether the device supports cooling hardware.
 
         Reads the cooling HC total energy register (command 0A0648).
@@ -860,22 +557,22 @@ class THZDevice:
             True if cooling is supported, False if the payload is all zeros.
         """
         try:
-            result = self.read_block(bytes.fromhex("0A0648"), "get")
+            result = await self.read_block(bytes.fromhex("0A0648"), "get")
             # Response layout: [checksum, addr0, addr1, addr2, val0, val1, ...]
             # Bytes 4-5 hold the register value; all zeros = no cooling hardware.
             if len(result) >= 6 and result[4:6] == b"\x00\x00":
                 _LOGGER.debug(
-                    "Cooling probe: register 0A0648 returned zero payload – no cooling"
+                    "Cooling probe: register 0A0648 returned zero payload - no cooling"
                 )
                 return False
             return True
-        except (RuntimeError, ConnectionError, OSError) as e:
+        except DEVICE_ERRORS as e:
             _LOGGER.warning(
                 "Cooling probe failed, assuming cooling is supported: %s", e
             )
             return True
 
-    def read_value(
+    async def read_value(
         self, addr_bytes: bytes, get_or_set: str, offset: int, length: int
     ) -> bytes:
         r"""Read a value from the THZ device.
@@ -889,21 +586,53 @@ class THZDevice:
         Returns:
             The requested bytes from the device response.
         """
-        response = self.read_write_register(addr_bytes, get_or_set)
+        response = await self.read_write_register(addr_bytes, get_or_set)
         return response[offset : offset + length]
 
-    def write_value(self, addr_bytes: bytes, value: bytes) -> None:
+    async def write_value(self, addr_bytes: bytes, value: bytes) -> None:
         r"""Write a value to the THZ device.
 
         Args:
             addr_bytes: Register address bytes (e.g. b'\xfb').
             value: Bytes to write to the device.
         """
-        self.read_write_register(addr_bytes, "set", value)
+        await self.read_write_register(addr_bytes, "set", value)
         _LOGGER.debug("Value %s written to address %s", value, addr_bytes.hex())
 
-    def write_block_value(
-        self, block_addr: bytes, offset: int, length: int, value: bytes
+    async def update_value(
+        self,
+        addr_bytes: bytes,
+        offset: int,
+        length: int,
+        updates: Mapping[int, int],
+    ) -> None:
+        """Replace single bytes of a register value, keeping the others.
+
+        Reads ``length`` bytes at ``offset``, sets the byte at each index of
+        ``updates`` and writes the value back. Run through async_execute,
+        so no other request reaches the line between the read and the write.
+
+        Raises:
+            THZProtocolError: If the device answers fewer than ``length``
+                bytes; writing a padded value would overwrite the rest.
+        """
+        current = bytearray(await self.read_value(addr_bytes, "get", offset, length))
+        if len(current) < length:
+            raise THZProtocolError(
+                f"update_value: register {addr_bytes.hex()} answered "
+                f"{len(current)} of {length} bytes"
+            )
+        for index, value in updates.items():
+            current[index] = value
+        await self.write_value(addr_bytes, bytes(current))
+
+    async def write_block_value(
+        self,
+        block_addr: bytes,
+        offset: int,
+        length: int,
+        value: bytes,
+        mask: int | bytes | None = None,
     ) -> None:
         r"""Write a value inside a register block using read-modify-write (2xx).
 
@@ -917,49 +646,69 @@ class THZDevice:
 
         Args:
             block_addr: Single-byte block address (e.g. b'\x17' for block "pxx17").
-            offset: Byte offset of the parameter within the decoded block response.
-                    The decoded response starts with a CRC byte at index 0, so
-                    offset=4 corresponds to payload byte 3.
+            offset: Byte offset of the parameter within the decoded block response,
+                    which starts with the CRC byte at index 0 followed by the
+                    echoed block address.
             length: Number of bytes occupied by the parameter value.
             value: Encoded bytes to write (must be exactly ``length`` bytes).
+            mask: Optional bit mask: only the masked bits are taken from
+                ``value``, the others are kept. An int applies to every
+                target byte (single-bit flags that share a byte); bytes give
+                one mask per target byte (single bytes of a longer value).
 
         Raises:
             ValueError: If ``value`` is not ``length`` bytes, or if the offset/length
                         is out of range for the block.
-            RuntimeError: If the device read or write fails.
+            THZProtocolError: If the device read or write fails, or the read-back
+                block does not echo ``block_addr``.
         """
         if len(value) != length:
             raise ValueError(
                 f"write_block_value: value length {len(value)} != expected {length}"
             )
 
-        # Read the current block.
-        # decode_response returns [CRC_byte] + PAYLOAD_BYTES, so response[1:] is the
-        # raw payload that must be sent back unchanged (except for the modified bytes).
-        response = self.read_write_register(block_addr, "get")
+        # Read the current block. decode_response returns
+        # [CRC] + [address echo] + [data]; only the data is sent back, since
+        # read_write_register prepends block_addr itself (FHEM's THZ_Set
+        # likewise re-encodes the read-back message with the address once).
+        response = await self.read_write_register(block_addr, "get")
+        header_len = 1 + len(block_addr)
+        echo = response[1:header_len]
+        if echo != block_addr:
+            raise THZProtocolError(
+                f"write_block_value: unexpected address echo {echo.hex()} "
+                f"for block {block_addr.hex()}"
+            )
+        payload = bytearray(response[header_len:])
 
-        # response[0] = calculated CRC; response[1:] = PAYLOAD_BYTES from device.
-        payload = bytearray(response[1:])
-
-        # Register map offsets are relative to the full decoded response (CRC at 0),
-        # so we subtract 1 to get the index into the payload slice.
-        payload_offset = offset - 1
+        # Register map offsets are relative to the full decoded response (CRC
+        # at 0, address echo after it), so shift them into the data slice.
+        payload_offset = offset - header_len
         if payload_offset < 0 or payload_offset + length > len(payload):
             raise ValueError(
                 f"write_block_value: offset={offset}/length={length} out of range "
                 f"for block {block_addr.hex()} (payload size {len(payload)})"
             )
 
-        payload[payload_offset : payload_offset + length] = value
+        if mask is None:
+            payload[payload_offset : payload_offset + length] = value
+        else:
+            for i, byte in enumerate(value):
+                bits = mask if isinstance(mask, int) else mask[i]
+                old = payload[payload_offset + i]
+                payload[payload_offset + i] = (old & ~bits & 0xFF) | (byte & bits)
 
         # Write the modified payload back to the device.
-        self.read_write_register(block_addr, "set", bytes(payload))
+        await self.read_write_register(block_addr, "set", bytes(payload))
         _LOGGER.debug(
             "Block value written: block=%s offset=%d length=%d value=%s",
-            block_addr.hex(), offset, length, value.hex(),
+            block_addr.hex(),
+            offset,
+            length,
+            value.hex(),
         )
 
-    def read_block(self, addr_bytes: bytes, get_or_set: str) -> bytes:
+    async def read_block(self, addr_bytes: bytes, get_or_set: str) -> bytes:
         r"""Read a block from the THZ device.
 
         Args:
@@ -969,14 +718,24 @@ class THZDevice:
         Returns:
             block read from the device
         """
-        return self.read_write_register(addr_bytes, get_or_set)
+        return await self.read_write_register(addr_bytes, get_or_set)
 
     @property
     def firmware_version(self) -> str:
         """Return the firmware version of the device."""
         if self._firmware_version is None:
-            raise RuntimeError("Device not initialized or firmware version unknown")
+            raise THZNotInitializedError(
+                "Device not initialized or firmware version unknown"
+            )
         return self._firmware_version
+
+    @property
+    def firmware_profile(self) -> str:
+        """Return the firmware profile the register maps were chosen for.
+
+        The forced override if one is configured, else the reported firmware.
+        """
+        return self._resolve_effective_firmware()
 
     @property
     def available_reading_blocks(self) -> list[str]:
@@ -984,3 +743,7 @@ class THZDevice:
         if self.register_map_manager:
             return list(self.register_map_manager.get_all_registers().keys())
         return []
+
+
+def _ignore_link(err: BaseException | None) -> None:
+    """Stand in for THZDevice._note_link where the link is not tracked."""

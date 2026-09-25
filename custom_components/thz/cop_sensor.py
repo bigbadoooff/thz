@@ -22,18 +22,16 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import (
-    SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from ._typing_compat import get_runtime_data
-from .const import DOMAIN
+from .devices import assign_subdevices, thz_device_info
+from .runtime_data import THZConfigEntry
 from .value_codec import decode_raw_value
 
 if TYPE_CHECKING:
@@ -47,27 +45,27 @@ PARALLEL_UPDATES = 0
 
 
 # Maps sensor names to (block_name, byte_offset, byte_length, decode_type, factor).
-# Offsets/lengths match the sensor.py conversion from readings_map_439.py nibble
-# notation:
-#   byte_offset = raw_offset // 2  (nibble 8 → byte 4)
-#   byte_length = (raw_length + 1) // 2  (nibble-length 8 → 4 bytes)
+# Byte positions as ReadField computes them from readings_map_439.py's nibble
+# notation (nibble offset 8, length 8 → byte 4, 4 bytes).
+_POWER_BLOCK = "pxxFB"
+
 # All energy blocks are PAIRED (cmd2 + cmd3 combined as high*1000 + low), so the
 # coordinator stores a 4-byte signed integer at bytes 4:8 — hence byte_length=4.
 _ENERGY_SENSOR_BLOCKS: dict[str, tuple[str, int, int, str, float]] = {
-    "sHeatDHWDay":     ("pxx0A092A", 4, 4, "hex2int", 1.0),
-    "sHeatDHWTotal":   ("pxx0A092C", 4, 4, "hex2int", 1.0),
-    "sHeatHCDay":      ("pxx0A092E", 4, 4, "hex2int", 1.0),
-    "sHeatHCTotal":    ("pxx0A0930", 4, 4, "hex2int", 1.0),
-    "sElectrDHWDay":   ("pxx0A091A", 4, 4, "hex2int", 1.0),
+    "sHeatDHWDay": ("pxx0A092A", 4, 4, "hex2int", 1.0),
+    "sHeatDHWTotal": ("pxx0A092C", 4, 4, "hex2int", 1.0),
+    "sHeatHCDay": ("pxx0A092E", 4, 4, "hex2int", 1.0),
+    "sHeatHCTotal": ("pxx0A0930", 4, 4, "hex2int", 1.0),
+    "sElectrDHWDay": ("pxx0A091A", 4, 4, "hex2int", 1.0),
     "sElectrDHWTotal": ("pxx0A091C", 4, 4, "hex2int", 1.0),
-    "sElectrHCDay":    ("pxx0A091E", 4, 4, "hex2int", 1.0),
-    "sElectrHCTotal":  ("pxx0A0920", 4, 4, "hex2int", 1.0),
+    "sElectrHCDay": ("pxx0A091E", 4, 4, "hex2int", 1.0),
+    "sElectrHCTotal": ("pxx0A0920", 4, 4, "hex2int", 1.0),
 }
 
 
 async def async_setup_cop_sensors(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: THZConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up COP sensor entities from a config entry.
@@ -84,16 +82,21 @@ async def async_setup_cop_sensors(
     Returns:
         None
     """
-    entry_data = get_runtime_data(config_entry)
-    coordinators = entry_data["coordinators"]
-    device_id = entry_data["device_id"]
-    device = entry_data["device"]
+    entry_data = config_entry.runtime_data
+    # Blocks the firmware does not have never deliver energy values.
+    coordinators = {
+        block: coordinator
+        for block, coordinator in entry_data.coordinators.items()
+        if block not in entry_data.unsupported_blocks
+    }
+    device_id = entry_data.device_id
+    device = entry_data.device
     firmware_version = device.firmware_version
 
     # COP sensors are only available for firmware versions with energy values
     # Currently: 4.39 and possibly 5.39
     if not _has_energy_values(firmware_version):
-        _LOGGER.info(
+        _LOGGER.debug(
             "Firmware version %s does not support energy values, skipping COP sensors",
             firmware_version,
         )
@@ -101,12 +104,17 @@ async def async_setup_cop_sensors(
 
     cop_sensors: list[SensorEntity] = []
 
-    # Create COP sensors based on available data
-    # Check if we have power sensors for current COP (mainly in fw 206, 214)
-    if _has_power_sensors(coordinators):
-        cop_sensors.append(
-            THZCurrentCOPSensor(coordinators, device_id, "current_cop_total")
-        )
+    # Current COP from the instantaneous power readings in pxxFB, located via
+    # the active firmware's register map rather than guessed.
+    power_coordinator = entry_data.polled_coordinator(_POWER_BLOCK)
+    register_manager = entry_data.register_manager
+    if power_coordinator is not None and register_manager is not None:
+        qc = _power_field_layout(register_manager, "actualPower_Qc")
+        pel = _power_field_layout(register_manager, "actualPower_Pel")
+        if qc is not None and pel is not None:
+            cop_sensors.append(
+                THZCurrentCOPSensor(power_coordinator, device_id, qc, pel)
+            )
 
     # Check if we have energy sensors for daily/lifetime COP (mainly in fw 439)
     if _has_energy_sensors(coordinators):
@@ -139,10 +147,11 @@ async def async_setup_cop_sensors(
         )
 
     if cop_sensors:
-        async_add_entities(cop_sensors, True)
-        _LOGGER.info("Created %d COP sensors", len(cop_sensors))
+        assign_subdevices(cop_sensors, config_entry)
+        async_add_entities(cop_sensors)
+        _LOGGER.debug("Created %d COP sensors", len(cop_sensors))
     else:
-        _LOGGER.warning("No COP sensors could be created - missing required data")
+        _LOGGER.debug("No COP sensors could be created - missing required data")
 
 
 def _has_energy_values(firmware_version: str) -> bool:
@@ -165,23 +174,18 @@ def _has_energy_values(firmware_version: str) -> bool:
     return fw_int >= 439
 
 
-def _has_power_sensors(coordinators: dict[str, Any]) -> bool:
-    """Check if power sensors are available in coordinator data.
+def _power_field_layout(
+    register_manager: Any, field_name: str
+) -> tuple[int, int, float] | None:
+    """Return (byte_offset, byte_length, factor) of a pxxFB power field.
 
-    Args:
-        coordinators: Dictionary of coordinators by block.
-
-    Returns:
-        bool: True if power sensors are available, False otherwise.
+    Only "esp_mant" (float) entries qualify; firmwares that list the field
+    as a placeholder (e.g. "n.a." on 2.06) return None.
     """
-    # Power sensors (actualPower_Qc, actualPower_Pel) are typically in block pxx0B
-    # Check if we have that block with valid data
-    for block_name, coordinator in coordinators.items():
-        if coordinator.data is not None and len(coordinator.data) > 100:
-            # Power sensors are at offset 94 and 102, need at least 110 bytes
-            # This is a heuristic check
-            return True
-    return False
+    read_field = register_manager.find_field(_POWER_BLOCK, field_name)
+    if read_field is None or read_field.decode_type != "esp_mant":
+        return None
+    return read_field.byte_offset, read_field.byte_length, read_field.scale
 
 
 def _has_energy_sensors(coordinators: dict[str, Any]) -> bool:
@@ -201,45 +205,48 @@ def _has_energy_sensors(coordinators: dict[str, Any]) -> bool:
         bool: True if energy sensors are likely available, False otherwise.
     """
     # Energy sensor blocks typically have names like pxx0A091A, pxx0A091C, etc.
-    for block_name in coordinators.keys():
-        if "0A09" in block_name:
-            return True
-    return False
+    return any("0A09" in block_name for block_name in coordinators)
+
+
+def _cop_inputs(cop_type: str, period: str) -> tuple[str, ...]:
+    """Return the energy sensors of a COP: "Day" or "Total" heat and power."""
+    circuits = ("DHW", "HC") if cop_type == "Total" else (cop_type,)
+    return tuple(
+        f"s{kind}{circuit}{period}"
+        for circuit in circuits
+        for kind in ("Heat", "Electr")
+    )
 
 
 class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
     """Sensor for current/instantaneous COP based on power values.
 
-    COP = actualPower_Qc / actualPower_Pel
-    where:
-    - actualPower_Qc: Thermal power output (kW)
-    - actualPower_Pel: Electrical power input (kW)
+    COP = actualPower_Qc / actualPower_Pel, both read from pxxFB at the
+    offsets the active firmware's register map declares.
     """
 
-    def __init__(self, coordinators: dict[str, Any], device_id: str, name: str) -> None:
+    def __init__(
+        self,
+        coordinator: Any,
+        device_id: str,
+        qc_layout: tuple[int, int, float],
+        pel_layout: tuple[int, int, float],
+    ) -> None:
         """Initialize the current COP sensor.
 
         Args:
-            coordinators: Dictionary of coordinators by block.
+            coordinator: The pxxFB coordinator.
             device_id: The unique device identifier.
-            name: Internal name for the sensor.
+            qc_layout: (byte_offset, byte_length, factor) of actualPower_Qc.
+            pel_layout: (byte_offset, byte_length, factor) of actualPower_Pel.
         """
-        # Find the coordinator with power data (typically pxx0B)
-        self._power_coordinator = None
-        for block_name, coordinator in coordinators.items():
-            if coordinator.data is not None and len(coordinator.data) > 100:
-                self._power_coordinator = coordinator
-                break
-
-        if self._power_coordinator is None:
-            # Use first available coordinator as fallback
-            self._power_coordinator = next(iter(coordinators.values()))
-
-        super().__init__(self._power_coordinator)
+        super().__init__(coordinator)
+        self._qc_layout = qc_layout
+        self._pel_layout = pel_layout
 
         self._device_id = device_id
         self._attr_unique_id = f"thz_{device_id}_current_cop"
-        self._attr_device_class = SensorDeviceClass.POWER_FACTOR
+        # A COP is a plain ratio: no device class fits (POWER_FACTOR is 0-1/%).
         self._attr_state_class = SensorStateClass.MEASUREMENT
         # Icon comes from icons.json (icon translations), not a hardcoded
         # _attr_icon, per HA's icon-translations quality-scale rule.
@@ -248,10 +255,11 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
         self._attr_translation_key = "current_cop"
         self._attr_has_entity_name = True
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        super()._handle_coordinator_update()
+    @staticmethod
+    def _read_power(payload: bytes, layout: tuple[int, int, float]) -> float:
+        offset, length, factor = layout
+        value = decode_raw_value(payload[offset : offset + length], "esp_mant", factor)
+        return float(value)
 
     @property
     def native_value(self) -> StateType | float | None:
@@ -260,61 +268,50 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
         Returns:
             float | None: The current COP value, or None if data is unavailable.
         """
-        if self.coordinator.data is None:
+        payload = self.coordinator.data
+        if payload is None:
+            return None
+
+        min_length = max(o + n for o, n, _ in (self._qc_layout, self._pel_layout))
+        if len(payload) < min_length:
+            _LOGGER.debug(
+                "Payload too short for power sensors: %d bytes, need %d",
+                len(payload),
+                min_length,
+            )
             return None
 
         try:
-            payload = self.coordinator.data
-
-            # Extract actualPower_Qc and actualPower_Pel using nibble→byte conversion
-            # Register map uses nibble offsets/lengths (register_map_all.py):
-            #   actualPower_Qc:  nibble offset=94, nibble length=8
-            #   actualPower_Pel: nibble offset=102, nibble length=8
-            # byte_offset = nibble_offset // 2; byte_length = (nibble_length + 1) // 2
-            qc_byte_offset = 94 // 2    # = 47
-            qc_byte_length = (8 + 1) // 2  # = 4
-            pel_byte_offset = 102 // 2  # = 51
-            pel_byte_length = (8 + 1) // 2  # = 4
-            min_length = pel_byte_offset + pel_byte_length  # = 55
-
-            if len(payload) < min_length:
-                _LOGGER.debug(
-                    "Payload too short for power sensors: %d bytes, need %d",
-                    len(payload),
-                    min_length,
-                )
-                return None
-
-            qc_bytes = payload[qc_byte_offset : qc_byte_offset + qc_byte_length]
-            pel_bytes = payload[pel_byte_offset : pel_byte_offset + pel_byte_length]
-
-            # Decode using esp_mant format
-            qc_value = decode_raw_value(qc_bytes, "esp_mant", 1.0)  # kW
-            pel_value = decode_raw_value(pel_bytes, "esp_mant", 1.0)  # kW
-
-            # Calculate COP
-            if isinstance(pel_value, (int, float)) and pel_value > 0:
-                if isinstance(qc_value, (int, float)) and qc_value >= 0:
-                    cop = qc_value / pel_value
-                    # Sanity check: COP should be between 0 and 10 for heat pumps
-                    if 0 <= cop <= 10:
-                        return round(cop, 2)
-                    else:
-                        _LOGGER.debug("Calculated COP out of range: %.2f", cop)
-                        return None
-
-            return None
-
-        except (ValueError, IndexError, TypeError, ZeroDivisionError) as err:
+            qc_value = self._read_power(payload, self._qc_layout)
+            pel_value = self._read_power(payload, self._pel_layout)
+        except (ValueError, IndexError, TypeError) as err:
             _LOGGER.debug("Error calculating current COP: %s", err)
             return None
+
+        if pel_value <= 0 or qc_value < 0:
+            return None
+        cop = qc_value / pel_value
+        # Sanity check: COP should be between 0 and 10 for heat pumps
+        if 0 <= cop <= 10:
+            return round(cop, 2)
+        _LOGGER.debug("Calculated COP out of range: %.2f", cop)
+        return None
+
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity with the device."""
-        return {
-            "identifiers": {(DOMAIN, self._device_id)},
-        }
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )
 
 
 class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
@@ -327,26 +324,60 @@ class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
     """
 
     def __init__(
-        self, coordinators: dict[str, Any], device_id: str
+        self, coordinators: dict[str, Any], device_id: str, inputs: tuple[str, ...]
     ) -> None:
         """Initialize common COP sensor state.
 
         Args:
             coordinators: Dictionary of coordinators by block.
             device_id: The unique device identifier.
+            inputs: The energy sensors the COP is computed from; the entity
+                follows the coordinators of their blocks.
         """
         self._coordinators = coordinators
-        primary_coordinator = next(iter(coordinators.values()))
+        blocks = dict.fromkeys(
+            _ENERGY_SENSOR_BLOCKS[name][0]
+            for name in inputs
+            if name in _ENERGY_SENSOR_BLOCKS
+        )
+        self._input_coordinators = [
+            coordinators[block] for block in blocks if block in coordinators
+        ]
+        primary_coordinator = (
+            self._input_coordinators[0]
+            if self._input_coordinators
+            else next(iter(coordinators.values()))
+        )
         super().__init__(primary_coordinator)
 
         self._device_id = device_id
-        self._attr_device_class = SensorDeviceClass.POWER_FACTOR
+        # A COP is a plain ratio: no device class fits (POWER_FACTOR is 0-1/%).
         self._attr_state_class = SensorStateClass.MEASUREMENT
         # Icon comes from icons.json (icon translations), not a hardcoded
         # _attr_icon, per HA's icon-translations quality-scale rule.
         self._attr_native_unit_of_measurement = None  # COP is dimensionless
         self._attr_suggested_display_precision = 2
         self._attr_has_entity_name = True
+
+    async def async_added_to_hass(self) -> None:
+        """Also follow the other energy blocks the COP is computed from."""
+        await super().async_added_to_hass()
+        for coordinator in self._input_coordinators:
+            if coordinator is not self.coordinator:
+                self.async_on_remove(
+                    coordinator.async_add_listener(self._handle_input_update)
+                )
+
+    @callback
+    def _handle_input_update(self) -> None:
+        """Write the state when another energy block was read."""
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Return whether every energy block the COP needs was read."""
+        coordinators = self._input_coordinators or [self.coordinator]
+        return all(c.last_update_success for c in coordinators)
 
     def _get_sensor_value(self, sensor_name: str) -> float | None:
         """Get the current value of an energy sensor directly from coordinator data.
@@ -380,12 +411,21 @@ class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
         except (ValueError, TypeError):
             return None
 
+    # Sub-device group, set by devices.assign_subdevices before the entity
+    # is added; None links the entity to the heat pump itself.
+    _subdevice: str | None = None
+    _subdevice_device_name: str | None = None
+    _subdevice_area: str | None = None
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information to link this entity with the device."""
-        return {
-            "identifiers": {(DOMAIN, self._device_id)},
-        }
+        return thz_device_info(
+            self._device_id,
+            self._subdevice,
+            self._subdevice_device_name,
+            self._subdevice_area,
+        )
 
 
 class THZDailyCOPSensor(THZBaseCOPSensor):
@@ -405,7 +445,7 @@ class THZDailyCOPSensor(THZBaseCOPSensor):
             name: Internal name for the sensor.
             cop_type: Type of COP calculation ("DHW", "HC", or "Total").
         """
-        super().__init__(coordinators, device_id)
+        super().__init__(coordinators, device_id, _cop_inputs(cop_type, "Day"))
 
         self._cop_type = cop_type
         self._heat_sensor: str | None
@@ -487,7 +527,7 @@ class THZLifetimeCOPSensor(THZBaseCOPSensor):
             name: Internal name for the sensor.
             cop_type: Type of COP calculation ("DHW", "HC", or "Total").
         """
-        super().__init__(coordinators, device_id)
+        super().__init__(coordinators, device_id, _cop_inputs(cop_type, "Total"))
 
         self._cop_type = cop_type
         self._heat_sensor: str | None
@@ -550,4 +590,3 @@ class THZLifetimeCOPSensor(THZBaseCOPSensor):
                 return round(cop, 2)
 
         return None
-

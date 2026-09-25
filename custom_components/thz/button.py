@@ -11,7 +11,6 @@ Currently exposed buttons:
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -20,8 +19,12 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .base_entity import THZBaseEntity
+from .const import DOMAIN
 from .entity_translations import get_translation_key
+from .exceptions import DEVICE_ERRORS
+from .parameter_io import async_write_parameter
 from .platform_setup import async_setup_write_platform
+from .register_maps.model import WriteParam
 from .thz_device import THZDevice
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +45,26 @@ async def async_setup_entry(
     )
 
 
+# Byte of FHEM's "<command>0000" set message that the parsing rule of a
+# button's type sets to the value: the rule's nibble offset without the
+# checksum (THZ_Set and %parsinghash in docs/legacy/00_THZ.pm). A rule
+# beyond the message extends it with zeros.
+_FHEM_VALUE_BYTE = {"0clean": 3, "D1last": 1}
+
+
+def button_payload(entry: WriteParam) -> bytes:
+    """Return the data bytes FHEM sends for a button's command with value 0.
+
+    A button inside a 2.x block zeroes its own slot of the block.
+    """
+    if entry.block is not None:
+        return bytes(entry.block.length)
+    command_length = len(bytes.fromhex(entry.command))
+    index = _FHEM_VALUE_BYTE.get(entry.decode_type or "", command_length)
+    message = bytes(max(command_length + 2, index + 1))
+    return message[command_length:]
+
+
 class THZButton(THZBaseEntity, ButtonEntity):
     """Representation of a THZ Button entity.
 
@@ -52,10 +75,9 @@ class THZButton(THZBaseEntity, ButtonEntity):
     def __init__(
         self,
         name: str,
-        entry: dict[str, Any],
+        entry: WriteParam,
         device: THZDevice,
         device_id: str,
-        scan_interval: int | None = None,
         entity_id_style: str = "default",
         entity_visibility: str = "default",
         entity_id_prefix: str | None = None,
@@ -64,10 +86,9 @@ class THZButton(THZBaseEntity, ButtonEntity):
 
         Args:
             name: The name of the button.
-            entry: The register entry dict from the write map.
+            entry: The write-map parameter.
             device: The device instance this button communicates with.
             device_id: The device identifier for registry linking.
-            scan_interval: Not used for buttons; accepted for API compatibility.
             entity_id_style: "default" or "fhem" (see base_entity.py).
             entity_visibility: "default"/"extended"/"all" (see base_entity.py).
             entity_id_prefix: Optional device alias prefix for "fhem"-style
@@ -75,49 +96,39 @@ class THZButton(THZBaseEntity, ButtonEntity):
         """
         super().__init__(
             name=name,
-            command=entry["command"],
+            command=entry.command,
             device=device,
             device_id=device_id,
-            icon=entry.get("icon") or "mdi:gesture-tap-button",
-            scan_interval=scan_interval,
+            icon=entry.icon or "mdi:gesture-tap-button",
             translation_key=get_translation_key(name),
             entity_id_style=entity_id_style,
             entity_visibility=entity_visibility,
             entity_id_prefix=entity_id_prefix,
             domain="button",
         )
-
-    async def async_added_to_hass(self) -> None:
-        """Skip base periodic polling setup for stateless buttons."""
-        # Intentionally do not call super().async_added_to_hass() here because
-        # THZBaseEntity schedules a periodic update timer that is not needed
-        # for write-only button entities without readable state.
-        return
+        self._entry = entry
 
     async def async_update(self) -> None:
-        """Buttons have no readable state; override to suppress polling."""
+        """Buttons have no readable state (and no _poll_key: nothing is polled)."""
         return
 
     async def async_press(self) -> None:
         """Handle the button press by sending the write command to the device.
 
-        Sends the configured command with a zero-value payload.  The device
-        interprets such commands as a one-shot trigger (e.g. clearing the
-        fault log).
+        Sends the configured command with a zero value, byte for byte as
+        FHEM does (see button_payload). The device interprets such commands
+        as a one-shot trigger (e.g. clearing the fault log).
         """
         _LOGGER.debug("Pressing button %s (command: %s)", self.name, self._command)
         try:
-            await self._device.async_execute(
-                self.hass,
-                self._device.write_value,
-                bytes.fromhex(self._command),
-                b"\x00",
+            await async_write_parameter(
+                self._device, self._entry, button_payload(self._entry)
             )
-            _LOGGER.info("Button %s pressed successfully", self.name)
-        except (ValueError, TypeError, OSError, RuntimeError, ConnectionError) as err:
-            _LOGGER.error(
-                "Error pressing button %s: %s", self.name, err, exc_info=True
-            )
+            _LOGGER.debug("Button %s pressed successfully", self.name)
+        except (ValueError, TypeError, *DEVICE_ERRORS) as err:
+            _LOGGER.error("Error pressing button %s: %s", self.name, err, exc_info=True)
             raise HomeAssistantError(
-                f"Unable to execute THZ button '{self.name}'"
+                translation_domain=DOMAIN,
+                translation_key="button_press_failed",
+                translation_placeholders={"name": str(self.name)},
             ) from err

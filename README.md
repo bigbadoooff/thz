@@ -40,7 +40,9 @@ Parts of this software have been developed by the help of AI.
 - ✅ **Number Platform**: Adjust numeric settings and parameters
 - ✅ **Select Platform**: Choose between predefined options — including **passive cooling mode** (firmware 4.39/5.39)
 - ✅ **Time Platform**: Set time-based parameters, schedules and programmes
-- ✅ **Climate Platform**: Full climate entities for Heating Circuit 1, Heating Circuit 2, and Domestic Hot Water — with temperature control, HVAC mode, preset and fan mode support
+- ✅ **Climate Platform**: Climate entities for Heating Circuit 1 and Heating Circuit 2 — with temperature control, HVAC mode and preset support
+- ✅ **Water Heater Platform**: Hot water as a water heater entity — temperature, setpoint and eco (setback) / performance / off state
+- ✅ **Fan Platform**: Ventilation as a fan entity — shows the current stage and starts unscheduled ventilation at stage 0–3
 - ✅ **Diagnostics**: Download a diagnostics report for troubleshooting (via Settings → Devices & Services)
 - ✅ **Device Registry Integration**: Proper device identification in Home Assistant
 - ✅ **Per-Block Polling Intervals**: Each register block has its own configurable poll interval
@@ -49,13 +51,14 @@ Parts of this software have been developed by the help of AI.
 
 ### Climate Entities
 
-Three climate entities are automatically created when the required data blocks are available:
+These entities are created when the required data blocks and parameters are available:
 
-| Entity | Source block | Supports |
+| Entity | Source | Supports |
 |--------|-------------|---------|
-| Heating Circuit 1 | `pxxF4` | Temperature setpoint, HVAC mode, preset (comfort/sleep/away), fan mode |
-| Heating Circuit 2 | `pxxF5` | Temperature setpoint, HVAC mode, preset — created only when HC2 is configured |
-| Domestic Hot Water | `pxxF3` | Temperature setpoint, HVAC mode |
+| Heating Circuit 1 (climate) | `pxxF4` | Temperature setpoint, HVAC mode (heat, cool with cooling support), preset (operating mode); a circuit in standby shows the action `off` |
+| Heating Circuit 2 (climate) | `pxxF5` | Temperature setpoint, HVAC mode, preset — created only when HC2 is configured |
+| Hot Water (water heater) | `pxxF3` | Temperature and setpoint in effect; state `performance` (day), `eco` (setback, night setpoint) or `off` (standby). Setting a temperature writes the day setpoint (`p04`), or the night setpoint (`p05`) while in eco. |
+| Ventilation (fan) | `p99startUnschedVent` (4.x/5.x), `pxxF6`/`pxxEE` (2.x) | The time programs set the ventilation stage; the fan controls *unscheduled ventilation*. A speed of 33/66/100 % starts it at stage 1/2/3, off starts it at stage 0, each for the time set in `p43`–`p46`; then the program takes over again. The program's stage settings (`p07` etc.) are not changed. Shown is the stage the ventilation runs at, also as the `stage` attribute: from the supply airflow of the current stage (`pxxE8`, when polled) compared with `p37`–`p39`, otherwise from today's fan time program (day stage `p07` inside a window, night stage `p08` outside). On 2.x firmware, which has no command to start ventilation, the fan only shows the stage (from the polled blocks `pxxF6` and `pxxEE`): the one set at the device while its time runs, otherwise the stage of the fan program state (day, night or standby). The fan reads its registers through the same parameter poller as the other settings, so it adds no extra requests for registers that are polled anyway. |
 
 HC1 also exposes **HVAC action** (heating / cooling / idle) and optional **cooling mode** when the device supports active cooling.
 
@@ -74,7 +77,7 @@ data:
 ```
 
 #### `thz.set_diverter_valve`
-Manual control of the 3-way diverter valve motor. Both `heating` and `dhw` directions are guarded by the `diverterValve` status bit in `pxxF2` — the command is refused if the heat pump is currently pressurising the opposite circuit. After 3 seconds the motor is automatically stopped and the stop is verified by reading back both motor registers.
+Manual control of the 3-way diverter valve motor. Both `heating` and `dhw` directions are guarded by the `diverterValve` status bit in `pxxF2`, read from the heat pump right before the move — the command is refused if the heat pump is currently pressurising the opposite circuit, or if `pxxF2` cannot be read. After 3 seconds the motor is automatically stopped and the stop is verified by reading back both motor registers.
 
 ```yaml
 service: thz.set_diverter_valve
@@ -130,6 +133,24 @@ Two independent settings control this, both asked during setup and changeable la
 
 Entities can also always be re-enabled individually via **Settings → Devices & Services → THZ → device → Show disabled entities**.
 
+### Sub-devices
+
+The entities can be grouped into sub-devices linked to the heat pump:
+
+- Heating circuit 1
+- Heating circuit 2
+- Hot water
+- Ventilation
+- Compressor (compressor, refrigerant circuit, defrost, COP)
+- Solar
+- Cooling
+
+General entities, such as the clock, fault memory, versions, outside temperature and operating mode, stay on the heat pump device. Each sub-device has its own device page and can be put in its own area.
+
+The **Split into sub-devices** setting is asked during setup, on by default. It can be changed later via **Settings → Devices & Services → THZ → Configure**. Installations set up before this option existed keep the single device until you switch it on.
+
+Switching the split on or off keeps the entity IDs, but the displayed names change. With the split on, a name is made of the sub-device name and the entity name, for example "lwz Hot water DHW temperature". Automations that refer to entity IDs keep working. Automations that pick a *device* (device triggers, conditions or actions) must be pointed to the new device. When the split is switched off, the entities move back to the heat pump with their names, areas and enabled state intact, and the sub-devices are removed.
+
 ### COP (Coefficient of Performance) Sensors
 
 For firmware versions that support energy monitoring (e.g., 4.39), the integration automatically provides COP sensors:
@@ -162,8 +183,6 @@ A **Passive Cooling** select entity controls the passive cooling mode:
 | `bypass` | Bypass mode |
 | `sommerkassette` | Summer cassette mode |
 
-A corresponding energy sensor `sCoolHCTotal` tracks total passive cooling energy on firmware 5.39.
-
 ### Diagnostics
 
 The integration supports Home Assistant's built-in diagnostics download:
@@ -173,6 +192,60 @@ The integration supports Home Assistant's built-in diagnostics download:
 3. Click **Download Diagnostics**
 
 The report includes firmware version, connection status, coordinator last-update times, and redacted hex dumps of all currently-polled register blocks.
+
+### How Data Is Updated
+
+The integration polls the heat pump over its serial protocol; the heat pump
+never pushes anything. Only one request is on the line at a time.
+
+- **Read values** (sensors, binary sensors, climate, water heater): each
+  register block has its own coordinator and interval, 600 seconds by
+  default, set per block under **Reconfigure**. A block is read in one
+  request, and all entities of the block update together.
+- **Settings** (number, select, switch, time, fan, and the climate preset
+  and cooling setpoint): one parameter poller per
+  heat pump reads every setting once per **write interval** (3600 seconds by
+  default), one after the other. A register shown by several entities is
+  read once; disabled entities are not read. On 2.x firmware, settings
+  inside a polled block take their value from that block.
+- **After a change from Home Assistant** the entity shows the written value
+  at once, and the register (or, for a 2.x setting inside a polled block,
+  its block) is read again right away, so every entity showing it follows.
+- **Right now:** `homeassistant.update_entity` reads a setting at once;
+  `thz.refresh_block` re-reads a block.
+- **Clock:** compared with Home Assistant's time every 15 minutes (see
+  Device Clock).
+
+When the heat pump does not answer, the entities become unavailable and
+recover with the next successful read.
+
+### Events
+
+See [docs/automations.md](docs/automations.md) for example automations.
+
+Two event entities let automations react to things that happen once:
+
+| Entity | Event types | Fires when | Attributes |
+|--------|-------------|-----------|-----------|
+| Fault | `fault` | a new record appears in the fault memory (`pxxD1`, firmware 4.x/5.x) | `fault_number`, `fault_code`, `description`, `time`, `date` |
+| Filter change | `filter_both`, `filter_up`, `filter_down` | the heat pump starts asking for that filter change (`pxx0A0176`) | — |
+
+They use data that is polled anyway, so the blocks must be selected for
+polling. What is already there when Home Assistant starts (the fault
+history, a filter that is already due) fires nothing; the fault sensors and
+filter binary sensors show that state.
+
+### Device Clock
+
+The heat pump's time programs run on its own clock. Every 15 minutes the
+integration compares it with Home Assistant's time. If it is off by more
+than a minute:
+
+- with **Auto-sync clock** on (Reconfigure), the clock is corrected;
+- otherwise a **repair issue** appears under Settings → System → Repairs.
+  Fixing it sets the heat pump clock to Home Assistant's time, and can turn
+  on automatic sync for the future. The issue goes away by itself once the
+  clock is right again.
 
 ## Compatibility
 
@@ -310,8 +383,9 @@ registers that may not exist on the device (e.g. cooling-only blocks).
 
 1. Go to **Settings** → **Devices & Services** → **THZ**
 2. Click the three-dot menu on the integration entry and choose **Delete**
-3. Confirm the removal — this stops all polling, unregisters the `thz.*`
-   services, and removes the device and its entities from Home Assistant
+3. Confirm the removal — this stops all polling and removes the device and
+   its entities from Home Assistant. The `thz.*` services stay registered
+   until Home Assistant restarts without the integration.
 
 After deleting the integration in the UI, also remove the files depending on
 how it was installed:
@@ -324,6 +398,29 @@ how it was installed:
 Then restart Home Assistant. No credentials or external accounts are created
 by this integration, so there is nothing else to revoke — only the local
 serial/network connection to the heat pump is released.
+
+## Known Limitations
+
+- **One client per serial line.** The heat pump's interface serves one
+  program at a time. FHEM or another tool on the same USB port or ser2net
+  connection disturbs the communication.
+- **No discovery.** USB and ser2net connections are set up by hand.
+- **Settings update slowly.** A change made at the heat pump's control panel
+  shows up after the next write interval (1 hour by default), unless you
+  refresh the entity (see How Data Is Updated).
+- **Firmware coverage.** The register maps cover 2.06, 2.14, 2.14j, 4.19,
+  4.39, 5.09, 5.39 and 7.09. Any other firmware uses the 4.39 maps; some
+  values may then be missing or wrong. A firmware override is available
+  under Reconfigure.
+- **2.x firmware:** no fault memory sensors or fault events (different
+  `pxxD1` layout), and the ventilation can only be shown, not started.
+- **Cooling:** passive cooling exists on 4.39 and 5.39; active cooling only
+  on 5.x devices whose cooling hardware answers at setup.
+- **Hot water mode** follows the heat pump's time program and operating
+  mode; the water heater sets the temperature, not the mode.
+- **Faults while Home Assistant is down** fire no event when it starts; the
+  fault sensors still show them as new until acknowledged.
+- **Energy values and COP** need firmware 4.39 or newer.
 
 ## Troubleshooting
 
@@ -341,6 +438,30 @@ Check HA logs for `thz` entries. Common causes:
 
 Use `thz.read_raw_register` to verify that a specific block returns data on your device.
 
+### Logging
+
+In normal operation the integration logs one line at startup ("Connected to
+the heat pump") and otherwise only what needs attention:
+
+- a lost connection once as a warning, and once as info when it is back
+  (the blocks that fail meanwhile are not logged one by one);
+- a single setting that cannot be read while the heat pump answers, once
+  as a warning, and once as info when it reads again;
+- a sensor whose data is too short or cannot be decoded, and an unknown
+  select value, once until it reads correctly again;
+- a drifted device clock once, when its repair issue is raised (see Device
+  Clock).
+
+For troubleshooting, turn on **Enable debug logging** on the integration's
+page, or set the level in `configuration.yaml`, for example:
+
+```yaml
+logger:
+  logs:
+    custom_components.thz: debug              # everything
+    custom_components.thz.thz_device: debug   # only the serial/TCP exchange
+```
+
 ## Disclaimer
 
 **IMPORTANT**: This is an unofficial, community-developed integration and is not affiliated with, endorsed by, or supported by Stiebel Eltron or Tecalor.
@@ -353,7 +474,7 @@ Contributions are welcome!
 
 - **Bugs**: Open an issue with HA version, heat pump model, firmware version, and relevant log entries
 - **Compatibility reports**: Let us know which devices work (or don't)
-- **Code**: Fork → feature branch → PR with a clear description
+- **Code**: see [CONTRIBUTING.md](CONTRIBUTING.md) and [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Contributors
 

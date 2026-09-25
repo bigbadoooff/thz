@@ -6,31 +6,35 @@ connections via USB serial or network (ser2net).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-import serial.tools.list_ports
-import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.const import CONF_DEVICE, CONF_HOST, CONF_PORT
-from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers.selector import (
+    AreaSelector,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+import serial.tools.list_ports
+import voluptuous as vol
 
 from .const import (
     CONF_CONNECTION_TYPE,
+    CONF_DEVICE_IDENTIFIER,
     CONF_ENABLE_HC2,
     CONF_ENTITY_ID_STYLE,
     CONF_ENTITY_VISIBILITY,
     CONF_FIRMWARE_OVERRIDE,
+    CONF_SPLIT_DEVICES,
     CONNECTION_IP,
     CONNECTION_USB,
     DEFAULT_BAUDRATE,
     DEFAULT_PORT,
+    DEFAULT_SPLIT_DEVICES_NEW_ENTRY,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WRITE_INTERVAL,
     DOMAIN,
@@ -43,19 +47,22 @@ from .const import (
     WRITE_GROUP_LABELS,
     get_write_group_for_key,
 )
+from .devices import entry_unique_id
+from .exceptions import DEVICE_ERRORS
+from .register_maps.register_map_manager import RegisterMapManager
+from .runtime_data import loaded_runtime_data
 from .thz_device import THZDevice
 
 if TYPE_CHECKING:
     from ._typing_compat import ConfigFlowResult
 
-LOG_LEVELS = {
-    "Error": "error",
-    "Warning": "warning",
-    "Info": "info",
-    "Debug": "debug",
-}
-
 _LOGGER = logging.getLogger(__name__)
+
+
+CONNECTION_TYPE_LABELS = {
+    CONNECTION_IP: "Network (ser2net)",
+    CONNECTION_USB: "USB / Serial",
+}
 
 
 def _translated_select(labels: dict[str, str], translation_key: str) -> SelectSelector:
@@ -78,10 +85,86 @@ def _translated_select(labels: dict[str, str], translation_key: str) -> SelectSe
     )
 
 
+def merge_reconfigure_input(
+    data: Mapping[str, Any], user_input: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Merge the reconfigure form into the entry data.
+
+    The form carries one ``read_<block>`` checkbox and ``refresh_<block>``
+    interval per block and one ``write_<group>`` checkbox per write group
+    (``write_interval`` is a plain field, not a group);
+    they become ``selected_read_blocks``, ``refresh_intervals`` (only for
+    selected blocks) and ``selected_write_groups``. Every other field
+    replaces the entry value of the same name.
+    """
+    updated = dict(data)
+    fields: dict[str, Any] = {}
+    refresh_intervals: dict[str, Any] = {}
+    read_blocks: list[str] = []
+    write_groups: list[str] = []
+    for key, value in user_input.items():
+        if key.startswith("refresh_"):
+            refresh_intervals[key.removeprefix("refresh_")] = value
+        elif key.startswith("read_"):
+            if value:
+                read_blocks.append(key.removeprefix("read_"))
+        elif key.startswith("write_") and key.removeprefix("write_") in (
+            WRITE_GROUP_LABELS
+        ):
+            if value:
+                write_groups.append(key.removeprefix("write_"))
+        else:
+            fields[key] = value
+
+    if refresh_intervals:
+        updated["refresh_intervals"] = refresh_intervals
+    if "refresh_intervals" in updated:
+        updated["refresh_intervals"] = {
+            block: interval
+            for block, interval in updated["refresh_intervals"].items()
+            if block in read_blocks
+        }
+    if any(key.startswith("read_") for key in user_input):
+        # A form without block checkboxes leaves the selection as it is.
+        updated["selected_read_blocks"] = read_blocks
+    updated["selected_write_groups"] = write_groups
+    updated.update(fields)
+    return updated
+
+
+def _available_read_blocks(entry: config_entries.ConfigEntry) -> list[str]:
+    """Return the read blocks of the entry's firmware, loaded or not.
+
+    A loaded entry knows its register maps; otherwise (setup failed or is
+    retrying) the maps of the firmware stored at setup, or of the forced
+    profile, are used, without the cooling blocks: whether the heat pump
+    has cooling is only known once it answered. No device access either way.
+    """
+    runtime_data = loaded_runtime_data(entry)
+    if runtime_data is not None:
+        return list(runtime_data.register_manager.get_all_registers())
+    if "refresh_intervals" not in entry.data:
+        # Every block is polled and the cooling blocks are unknown: offering
+        # an incomplete list would drop blocks once the form is saved.
+        return []
+    override = entry.data.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO)
+    firmware = (
+        entry.data.get("firmware") if override == FIRMWARE_OVERRIDE_AUTO else override
+    )
+    if not firmware:
+        return []
+    return list(
+        RegisterMapManager(str(firmware), has_cooling=False).get_all_registers()
+    )
+
+
 class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Config flow for Stiebel Eltron THZ (LAN or USB)."""
 
     VERSION = 1
+    # 1.2: CONF_DEVICE_IDENTIFIER in the entry data; 1.4: unique_ids carry
+    # it (async_migrate_entry).
+    MINOR_VERSION = 4
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -93,7 +176,9 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.enable_hc2 = False
         self.alias = ""
 
-    async def async_step_user(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         """First step, select connection type and entity naming style."""
         if user_input is not None:
             self.entity_id_style = user_input.get(
@@ -103,6 +188,9 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_ENTITY_VISIBILITY, ENTITY_VISIBILITY_DEFAULT
             )
             self.enable_hc2 = user_input.get(CONF_ENABLE_HC2, False)
+            self.split_devices = user_input.get(
+                CONF_SPLIT_DEVICES, DEFAULT_SPLIT_DEVICES_NEW_ENTRY
+            )
             self.alias = user_input.get("alias", "").strip()
             if user_input["connection_type"] == CONNECTION_IP:
                 return await self.async_step_setup_ip()
@@ -110,12 +198,9 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_CONNECTION_TYPE, default=CONNECTION_IP): vol.In(
-                    {
-                        CONNECTION_IP: "Network (ser.net)",
-                        CONNECTION_USB: "USB / Serial",
-                    }
-                ),
+                vol.Required(
+                    CONF_CONNECTION_TYPE, default=CONNECTION_IP
+                ): _translated_select(CONNECTION_TYPE_LABELS, CONF_CONNECTION_TYPE),
                 # Optional short device name/alias (e.g. "lwz"). Shown as the
                 # device name in HA, and -- when entity_id_style is "fhem" --
                 # prepended to every entity's technical entity_id (e.g.
@@ -131,7 +216,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ): _translated_select(ENTITY_ID_STYLE_LABELS, CONF_ENTITY_ID_STYLE),
                 # Entity visibility tier: which less-common entities (HC2,
                 # schedules, advanced technical parameters) start enabled.
-                # "default" hides all of them (matching prior behavior),
+                # "default" hides all of them,
                 # "extended" enables everything except schedules, "all"
                 # enables everything. Can be changed later via Reconfigure,
                 # which retroactively bulk enables/disables existing entities.
@@ -143,12 +228,17 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # default; can be changed later via Reconfigure, which
                 # retroactively bulk enables/disables existing entities.
                 vol.Optional(CONF_ENABLE_HC2, default=False): bool,
+                # Group entities into sub-devices (heating circuits, hot
+                # water, ventilation, ...); can be changed via Reconfigure.
+                vol.Optional(
+                    CONF_SPLIT_DEVICES, default=DEFAULT_SPLIT_DEVICES_NEW_ENTRY
+                ): bool,
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema)
 
     async def async_step_setup_ip(
-        self, user_input=None
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Input for IP connection."""
         errors = {}
@@ -159,9 +249,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             port = user_input.get(CONF_PORT)
 
             # Basic IP validation
-            if not host:
-                errors[CONF_HOST] = "invalid_host"
-            elif not self._is_valid_ip_or_hostname(host):
+            if not host or not self._is_valid_ip_or_hostname(host):
                 errors[CONF_HOST] = "invalid_host"
 
             # Port validation
@@ -196,8 +284,8 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         Returns:
             True if valid, False otherwise.
         """
-        import re
         import ipaddress
+        import re
 
         # Try to parse as IP address
         try:
@@ -208,11 +296,8 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Check if it's a valid hostname
         # Hostname can contain letters, numbers, dots, and hyphens
-        hostname_pattern = r'^[a-zA-Z0-9]([a-zA-Z0-9\-\.]{0,253}[a-zA-Z0-9])?$'
-        if re.match(hostname_pattern, host):
-            return True
-
-        return False
+        hostname_pattern = r"^[a-zA-Z0-9]([a-zA-Z0-9\-\.]{0,253}[a-zA-Z0-9])?$"
+        return bool(re.match(hostname_pattern, host))
 
     async def async_step_setup_usb(
         self, user_input: dict[str, Any] | None = None
@@ -236,7 +321,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="setup_usb", data_schema=schema)
 
     async def async_step_reconfigure(
-        self, user_input: dict | None = None
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle reconfiguration initiated from the device UI."""
         entry_id = self.context.get("entry_id")
@@ -247,81 +332,40 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="invalid_entry_id")
 
         if user_input is not None:
-            # Merge user input with existing data to preserve required fields
-            updated_data = dict(entry.data)
+            # A cleared area is left out of the form data.
+            updated_data = merge_reconfigure_input(
+                entry.data, {"area": "", **user_input}
+            )
+            unique_id = entry_unique_id(updated_data)
+            if unique_id != entry.unique_id and any(
+                other.unique_id == unique_id
+                for other in self.hass.config_entries.async_entries(DOMAIN)
+                if other.entry_id != entry.entry_id
+            ):
+                return self.async_abort(reason="already_configured")
+            return self.async_update_reload_and_abort(
+                entry, unique_id=unique_id, data=updated_data, reason="reconfigured"
+            )
 
-            # Extract and rebuild refresh_intervals from form inputs
-            refresh_intervals = {}
-            selected_read_blocks = []
-            selected_write_groups = []
-            keys_to_remove = []
-            for key, value in user_input.items():
-                if key.startswith("refresh_"):
-                    block = key.replace("refresh_", "")
-                    refresh_intervals[block] = value
-                    keys_to_remove.append(key)
-                elif key.startswith("read_"):
-                    if value:
-                        selected_read_blocks.append(key.replace("read_", ""))
-                    keys_to_remove.append(key)
-                elif key.startswith("write_"):
-                    if value:
-                        selected_write_groups.append(key.replace("write_", ""))
-                    keys_to_remove.append(key)
-
-            # Remove processed keys from user_input
-            for key in keys_to_remove:
-                user_input.pop(key)
-
-            # Update refresh_intervals if any were modified
-            if refresh_intervals:
-                updated_data["refresh_intervals"] = refresh_intervals
-
-            # Update entity group selections (allow empty selections)
-
-            updated_data["selected_read_blocks"] = selected_read_blocks
-
-            if "refresh_intervals" in updated_data:
-
-                updated_data["refresh_intervals"] = {
-
-                    k: v
-
-                    for k, v in updated_data["refresh_intervals"].items()
-
-                    if k in selected_read_blocks
-
-                }
-
-
-
-            updated_data["selected_write_groups"] = selected_write_groups
-
-            # Update other fields
-            updated_data.update(user_input)
-
-            # Update config entry with merged values
-            self.hass.config_entries.async_update_entry(entry, data=updated_data)
-            # Reload integration to apply changes
-            await self.hass.config_entries.async_reload(entry.entry_id)
-            return self.async_abort(reason="reconfigured")
-
-        # Prefill current values
-        data = dict(entry.data)
-        if data is None:
-            return self.async_abort(reason="no_data_in_entry")
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=await self.reconfigure_schema(data),
+            data_schema=await self.reconfigure_schema(
+                dict(entry.data), _available_read_blocks(entry)
+            ),
         )
 
-    async def reconfigure_schema(self, defaults: dict | None = None) -> vol.Schema:
-        """Generate form schema with defaults."""
-        defaults = defaults or {}
+    async def reconfigure_schema(
+        self,
+        defaults: dict[str, Any] | None = None,
+        available_blocks: list[str] | None = None,
+    ) -> vol.Schema:
+        """Generate form schema with defaults.
 
-        area_registry = ar.async_get(self.hass)
-        areas = {area.id: area.name for area in area_registry.async_list_areas()}
-        areas[""] = "-- No Area --"
+        ``available_blocks`` are the read blocks of the firmware; blocks not
+        polled now are offered unticked, so a block deselected earlier can
+        be selected again.
+        """
+        defaults = defaults or {}
 
         conn_type = defaults.get(CONF_CONNECTION_TYPE, CONNECTION_USB)
         schema_dict: dict[vol.Marker, Any] = {}
@@ -330,33 +374,46 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if conn_type == CONNECTION_USB:
             stored_device = defaults.get(CONF_DEVICE)
             ports, default_device = await self.get_ports(stored_device)
-            schema_dict[vol.Required(
-                CONF_DEVICE,
-                default=default_device,
-            )] = vol.In(ports) if ports else str
-            schema_dict[vol.Required(
-                "Baudrate",
-                default=defaults.get("Baudrate", DEFAULT_BAUDRATE),
-            )] = int
+            schema_dict[
+                vol.Required(
+                    CONF_DEVICE,
+                    default=default_device,
+                )
+            ] = vol.In(ports) if ports else str
+            schema_dict[
+                vol.Required(
+                    "Baudrate",
+                    default=defaults.get("Baudrate", DEFAULT_BAUDRATE),
+                )
+            ] = int
         else:  # IP connection
-            schema_dict[vol.Required(
-                CONF_HOST,
-                default=defaults.get(CONF_HOST, ""),
-            )] = str
-            schema_dict[vol.Required(
-                CONF_PORT,
-                default=defaults.get(CONF_PORT, DEFAULT_PORT),
-            )] = int
+            schema_dict[
+                vol.Required(
+                    CONF_HOST,
+                    default=defaults.get(CONF_HOST, ""),
+                )
+            ] = str
+            schema_dict[
+                vol.Required(
+                    CONF_PORT,
+                    default=defaults.get(CONF_PORT, DEFAULT_PORT),
+                )
+            ] = int
 
         # Common fields
-        schema_dict[vol.Optional(
-            "alias",
-            default=defaults.get("alias", ""),
-        )] = str
-        schema_dict[vol.Optional(
-            "area",
-            default=defaults.get("area", ""),
-        )] = vol.In(areas)
+        schema_dict[
+            vol.Optional(
+                "alias",
+                default=defaults.get("alias", ""),
+            )
+        ] = str
+        # A suggested value rather than a default, so the area can be cleared.
+        schema_dict[
+            vol.Optional(
+                "area",
+                description={"suggested_value": defaults.get("area") or None},
+            )
+        ] = AreaSelector()
 
         # Entity group selection: read blocks
         selected_read_blocks = defaults.get("selected_read_blocks")
@@ -365,10 +422,12 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # reports; any other choice forces a specific FHEM-style profile
         # (e.g. to add technician-level write entities, or to work around an
         # auto-detected firmware string with no dedicated register-map entry).
-        schema_dict[vol.Optional(
-            CONF_FIRMWARE_OVERRIDE,
-            default=defaults.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO),
-        )] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
+        schema_dict[
+            vol.Optional(
+                CONF_FIRMWARE_OVERRIDE,
+                default=defaults.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO),
+            )
+        ] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
 
         # Entity ID naming style: purely cosmetic, does not affect device
         # communication. "fhem" only changes HA's suggested_object_id for a
@@ -376,66 +435,99 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # exist in the registry (their entity_id stays whatever it already
         # is). Only newly-added blocks/entities, or ones removed and
         # recreated, pick up the new style after switching this here.
-        schema_dict[vol.Optional(
-            CONF_ENTITY_ID_STYLE,
-            default=defaults.get(CONF_ENTITY_ID_STYLE, ENTITY_ID_STYLE_DEFAULT),
-        )] = _translated_select(ENTITY_ID_STYLE_LABELS, CONF_ENTITY_ID_STYLE)
+        schema_dict[
+            vol.Optional(
+                CONF_ENTITY_ID_STYLE,
+                default=defaults.get(CONF_ENTITY_ID_STYLE, ENTITY_ID_STYLE_DEFAULT),
+            )
+        ] = _translated_select(ENTITY_ID_STYLE_LABELS, CONF_ENTITY_ID_STYLE)
 
         # Entity visibility tier: unlike entity_id_style, changing this HERE
         # retroactively bulk enables/disables entities already in the
         # registry (see _async_apply_entity_visibility_tier in __init__.py),
         # not just newly-created ones.
-        schema_dict[vol.Optional(
-            CONF_ENTITY_VISIBILITY,
-            default=defaults.get(CONF_ENTITY_VISIBILITY, ENTITY_VISIBILITY_DEFAULT),
-        )] = _translated_select(ENTITY_VISIBILITY_LABELS, CONF_ENTITY_VISIBILITY)
+        schema_dict[
+            vol.Optional(
+                CONF_ENTITY_VISIBILITY,
+                default=defaults.get(CONF_ENTITY_VISIBILITY, ENTITY_VISIBILITY_DEFAULT),
+            )
+        ] = _translated_select(ENTITY_VISIBILITY_LABELS, CONF_ENTITY_VISIBILITY)
 
         # Heating Circuit 2 entities: independent of the tier above. Like
         # entity_visibility, changing this retroactively bulk enables/
         # disables entities already in the registry.
-        schema_dict[vol.Optional(
-            CONF_ENABLE_HC2,
-            default=defaults.get(CONF_ENABLE_HC2, False),
-        )] = bool
+        schema_dict[
+            vol.Optional(
+                CONF_ENABLE_HC2,
+                default=defaults.get(CONF_ENABLE_HC2, False),
+            )
+        ] = bool
+
+        # Entries created before the option existed keep the single device.
+        schema_dict[
+            vol.Optional(
+                CONF_SPLIT_DEVICES,
+                default=defaults.get(CONF_SPLIT_DEVICES, False),
+            )
+        ] = bool
 
         # Refresh intervals for each block
-        refresh_intervals = defaults.get("refresh_intervals", {})
-        all_read_blocks = list(refresh_intervals.keys())
+        refresh_intervals = defaults.get("refresh_intervals")
+        if refresh_intervals is None:
+            # Entries without stored intervals poll every block (see
+            # _refresh_intervals in __init__.py); show them all as polled,
+            # whatever selection is stored.
+            refresh_intervals = dict.fromkeys(
+                available_blocks or [], DEFAULT_UPDATE_INTERVAL
+            )
+            selected_read_blocks = None
+        polled_blocks = list(refresh_intervals.keys())
+        all_read_blocks = polled_blocks + [
+            block for block in available_blocks or [] if block not in refresh_intervals
+        ]
         if selected_read_blocks is None:
-            # Legacy: all blocks in refresh_intervals are selected
-            selected_read_blocks = all_read_blocks
+            # No selection stored: every polled block counts as selected.
+            selected_read_blocks = polled_blocks
 
         for block in all_read_blocks:
-            schema_dict[vol.Optional(
-                f"read_{block}",
-                default=block in selected_read_blocks,
-            )] = bool
+            schema_dict[
+                vol.Optional(
+                    f"read_{block}",
+                    default=block in selected_read_blocks,
+                )
+            ] = bool
 
         # Entity group selection: write groups
         selected_write_groups = defaults.get("selected_write_groups")
         all_write_groups = list(WRITE_GROUP_LABELS.keys())
         if selected_write_groups is None:
-            # Legacy: all groups enabled
+            # No selection stored: every group counts as enabled.
             selected_write_groups = all_write_groups
 
         for group in all_write_groups:
-            schema_dict[vol.Optional(
-                f"write_{group}",
-                default=group in selected_write_groups,
-            )] = bool
+            schema_dict[
+                vol.Optional(
+                    f"write_{group}",
+                    default=group in selected_write_groups,
+                )
+            ] = bool
 
         # Refresh intervals for each block
-        for block, interval in refresh_intervals.items():
-            schema_dict[vol.Optional(
-                f"refresh_{block}",
-                default=interval,
-            )] = vol.All(int, vol.Range(min=5, max=86400))
+        for block in all_read_blocks:
+            schema_dict[
+                vol.Optional(
+                    f"refresh_{block}",
+                    default=refresh_intervals.get(block, DEFAULT_UPDATE_INTERVAL),
+                )
+            ] = vol.All(int, vol.Range(min=5, max=86400))
 
         # Write interval
-        schema_dict[vol.Optional(
-            "write_interval",
-            default=defaults.get("write_interval", DEFAULT_WRITE_INTERVAL),
-        )] = vol.All(int, vol.Range(min=5, max=86400))
+        schema_dict[
+            vol.Optional(
+                "write_interval",
+                default=defaults.get("write_interval", DEFAULT_WRITE_INTERVAL),
+            )
+        ] = vol.All(int, vol.Range(min=5, max=86400))
 
         # Auto-sync the device's real-time clock. Off by default: the clock
         # is always checked every 15 minutes and drift beyond a minute is
@@ -444,10 +536,12 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # of the backup_parameters / restore_parameters services, which
         # always correct/sync the clock outright — this only governs the
         # ongoing background check.)
-        schema_dict[vol.Optional(
-            "auto_sync_clock",
-            default=defaults.get("auto_sync_clock", False),
-        )] = bool
+        schema_dict[
+            vol.Optional(
+                "auto_sync_clock",
+                default=defaults.get("auto_sync_clock", False),
+            )
+        ] = bool
 
         return vol.Schema(schema_dict)
 
@@ -488,10 +582,8 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if os.path.isdir(by_id_dir):
                 for name in os.listdir(by_id_dir):
                     symlink = os.path.join(by_id_dir, name)
-                    try:
+                    with contextlib.suppress(OSError):
                         by_id_map[os.path.realpath(symlink)] = symlink
-                    except OSError:
-                        pass
         except OSError:
             pass
         return by_id_map
@@ -520,10 +612,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             by_id_path = by_id_map.get(real_device)
 
             desc = p.description
-            if desc and desc != p.device:
-                label = f"{desc} ({p.device})"
-            else:
-                label = p.device
+            label = f"{desc} ({p.device})" if desc and desc != p.device else p.device
 
             if by_id_path:
                 label = f"{label} [{os.path.basename(by_id_path)}]"
@@ -616,48 +705,40 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return THZConfigFlow._resolve_canonical(result, current_device)
 
     async def async_step_detect_blocks(
-        self, user_input=None
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Dynamically read available blocks from the heat pump."""
         data = self.connection_data
         conn_type = data["connection_type"]
 
+        # Refuse a heat pump that is already set up before opening its port:
+        # the running entry talks on that line, and a serial port can be
+        # opened twice, so a probe would interleave telegrams with it.
+        await self.async_set_unique_id(entry_unique_id(data))
+        self._abort_if_unique_id_configured()
+
+        if conn_type == "usb":
+            device = THZDevice(
+                connection="usb",
+                port=data.get(CONF_DEVICE),
+                baudrate=DEFAULT_BAUDRATE,
+            )
+        else:
+            device = THZDevice(
+                connection="ip",
+                host=data.get(CONF_HOST),
+                tcp_port=data.get(CONF_PORT, DEFAULT_PORT),
+                baudrate=data.get("baudrate", DEFAULT_BAUDRATE),
+            )
+
         try:
-
-            def create_and_init_device():
-                if conn_type == "usb":
-                    return THZDevice(
-                        connection="usb",
-                        port=data.get(CONF_DEVICE),  # <-- HIER!
-                        baudrate=DEFAULT_BAUDRATE,
-                    )
-
-                return THZDevice(
-                    connection="ip",
-                    host=data.get(CONF_HOST),
-                    tcp_port=data.get(CONF_PORT, DEFAULT_PORT),
-                    baudrate=data.get("baudrate", DEFAULT_BAUDRATE),
-                )
-
-            device: THZDevice = await self.hass.async_add_executor_job(
-                create_and_init_device
-            )
-
-            await device.async_initialize(self.hass)
-
-            unique_id = (
-                getattr(device, "unique_id", None)
-                or getattr(device, "serial", None)
-                or f"{conn_type}-{data.get(CONF_HOST) or data.get(CONF_DEVICE)}"
-            )
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_configured()
+            await device.async_initialize()
 
             firmware = device.firmware_version
-            _LOGGER.info("Firmware detected: %s", firmware)
+            _LOGGER.debug("Firmware detected: %s", firmware)
 
             blocks = device.available_reading_blocks
-            _LOGGER.info("Available blocks: %s", blocks)
+            _LOGGER.debug("Available blocks: %s", blocks)
 
             # Determine available write groups from the write register map
             write_manager = device.write_register_map_manager
@@ -666,22 +747,25 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "write_register_map_manager missing after async_initialize"
                 )
                 return self.async_abort(reason="cannot_detect_blocks")
-            write_registers = write_manager.get_all_registers()
             groups_found: set[str] = set()
-            for key in write_registers:
+            for key in write_manager.params():
                 groups_found.add(get_write_group_for_key(key))
             self.write_groups_available = sorted(groups_found)
 
-        except (OSError, RuntimeError):
+        except DEVICE_ERRORS:
             _LOGGER.exception("Error reading firmware/blocks")
             return self.async_abort(reason="cannot_detect_blocks")
+        finally:
+            # The probe connection must not outlive the flow: ser2net often
+            # allows a single client, and the entry opens its own connection.
+            device.close()
 
         self.blocks = blocks
         self.connection_data["firmware"] = firmware
         return await self.async_step_select_groups()
 
     async def async_step_select_groups(
-        self, user_input=None
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Allow user to select which entity groups to enable."""
         if user_input is not None:
@@ -704,15 +788,11 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Read block checkboxes
         for block in self.blocks:
-            schema_dict[
-                vol.Optional(f"read_{block}", default=True)
-            ] = bool
+            schema_dict[vol.Optional(f"read_{block}", default=True)] = bool
 
         # Write group checkboxes
         for group in self.write_groups_available:
-            schema_dict[
-                vol.Optional(f"write_{group}", default=True)
-            ] = bool
+            schema_dict[vol.Optional(f"write_{group}", default=True)] = bool
 
         schema = vol.Schema(schema_dict)
         return self.async_show_form(
@@ -721,7 +801,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_refresh_blocks(
-        self, user_input=None
+        self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Ask for individual refresh intervals per block."""
         selected_read_blocks = self.connection_data.get("selected_read_blocks")
@@ -748,8 +828,12 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self, "entity_visibility", ENTITY_VISIBILITY_DEFAULT
                 ),
                 CONF_ENABLE_HC2: getattr(self, "enable_hc2", False),
+                CONF_SPLIT_DEVICES: getattr(
+                    self, "split_devices", DEFAULT_SPLIT_DEVICES_NEW_ENTRY
+                ),
                 "alias": getattr(self, "alias", ""),
             }
+            data[CONF_DEVICE_IDENTIFIER] = entry_unique_id(data)
             conn_target = data.get("host") or data.get("device")
             title = f"THZ ({data['connection_type']}: {conn_target})"
             return self.async_create_entry(title=title, data=data)
@@ -763,9 +847,7 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         # Add write interval for number/switch/select/time entities
         write_key = vol.Optional("write_interval", default=DEFAULT_WRITE_INTERVAL)
-        schema_dict[write_key] = vol.All(
-            int, vol.Range(min=5, max=86400)
-        )
+        schema_dict[write_key] = vol.All(int, vol.Range(min=5, max=86400))
 
         # Optional firmware profile override (defaults to auto-detect; the
         # blocks listed above always reflect the auto-detected firmware,
@@ -775,20 +857,12 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # is safe for same-family choices like plain "439" -> "439technician",
         # which only adds write entities. To pick a different family's
         # profile, use Reconfigure after initial setup instead.)
-        schema_dict[vol.Optional(
-            CONF_FIRMWARE_OVERRIDE, default=FIRMWARE_OVERRIDE_AUTO
-        )] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
+        schema_dict[
+            vol.Optional(CONF_FIRMWARE_OVERRIDE, default=FIRMWARE_OVERRIDE_AUTO)
+        ] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
 
         schema = vol.Schema(schema_dict)
         return self.async_show_form(
             step_id="refresh_blocks",
             data_schema=schema,
-            description_placeholders={
-                "hint": (
-                    "Update interval per block (seconds, default "
-                    f"{DEFAULT_UPDATE_INTERVAL}), write_interval for write "
-                    "entities (number/switch/select/time, default "
-                    f"{DEFAULT_WRITE_INTERVAL})"
-                ),
-            },
         )
