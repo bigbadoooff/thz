@@ -96,6 +96,11 @@ FIRMWARE_MAPS = {
         "write": ["write_map_439_539", "write_map_539"],
         "read": ["readings_map_439", "readings_map_539"],
     },
+    # 7.59 (e.g. LWZ 5) uses the 5.39 maps.
+    "759": {
+        "write": ["write_map_439_539", "write_map_539"],
+        "read": ["readings_map_439", "readings_map_539"],
+    },
     # Fallback for any firmware string not listed above (e.g. "438", "437",
     # "440" — off-by-a-point-release 4.3x builds we don't have a dedicated
     # entry for). This mirrors the reference FHEM 00_THZ.pm module's own
@@ -308,6 +313,17 @@ class BaseRegisterMapManager:
         if not self._has_cooling:
             paired = {k: v for k, v in paired.items() if k not in _COOLING_READ_BLOCKS}
         return paired
+
+    def get_daily_blocks(self) -> frozenset[str]:
+        """Return the paired blocks the device resets every midnight.
+
+        Collected from the ``DAILY_BLOCKS`` of the loaded readings modules.
+        """
+        daily: set[str] = set()
+        for m_name in self._readings_map_names:
+            mod = sys.modules.get(f"{self._package}.{m_name}")
+            daily.update(getattr(mod, "DAILY_BLOCKS", ()))
+        return frozenset(daily & self.get_paired_blocks().keys())
 
     def get_registers_for_block(self, block: str) -> Any:
         """Get registers for a specific block."""

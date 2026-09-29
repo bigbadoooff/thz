@@ -6,23 +6,22 @@ All notable changes to the THZ integration are documented here.
 
 ## [Unreleased]
 
-### Added
+### Bug Fixes
 
-- **Strict typing:** mypy checks the whole integration in strict mode.
-- **Documentation:** use cases and example automations
-  (`docs/automations.md`: fault notification, filter reminder, hot water
-  from PV surplus, ventilation boost, weekly backup), and README sections on
-  how data is updated and on known limitations.
-- **Event entities for a new fault and a filter change.** "Fault" fires
-  `fault` for every record that appears in the fault memory, with its code,
-  name, time and date; "Filter change" fires `filter_both`, `filter_up` or
-  `filter_down` when the heat pump starts asking for that filter change.
-  Both read data that is polled anyway.
-- **Repair issue for a drifted device clock.** Without automatic clock
-  sync, a heat pump clock that is off by more than a minute raises a repair
-  issue instead of a daily persistent notification. Its fix sets the clock
-  to Home Assistant's time and can turn on automatic sync; the issue goes
-  away by itself once the clock is right again.
+- **Daily energy counters kept the Wh part across midnight** (#258). The
+  heat pump resets only the kWh register of a daily counter; the Wh
+  register keeps its value and counts on, so 1359 Wh became 359 Wh instead
+  of 0 and the whole day read too high. The integration now subtracts the
+  kept Wh part until the next reset, for the daily heat, electricity and
+  recovered heat counters and the daily COP. A day that ended below 1 kWh
+  shows no visible reset and is corrected at Home Assistant's midnight. The
+  correction starts with the first reset after the update and survives a
+  restart. Devices that reset both registers are not affected.
+- **Daily energy counters have the state class `total_increasing`**, so
+  Home Assistant's statistics take the midnight reset as a reset instead of
+  a negative consumption.
+
+## [0.7.0] – 2026-09-25
 
 ### Breaking changes
 
@@ -41,9 +40,63 @@ All notable changes to the THZ integration are documented here.
   ventilation runs at, from the supply airflow (`pxxE8`) or else from the
   fan time program. On 2.x firmware the fan only shows the stage (set at
   the device, or of the fan program state).
+- **Text sensors and selects have translated states with new keys.** They
+  showed English protocol names (e.g. *Wochentag* reading `Monday`): the weekday, season mode,
+  heating/DHW operating mode, program state and fault code sensors (plus the
+  new *Latest fault* sensor) are now enum sensors with translated states in
+  English and German, and the *Operating mode* and *Control valve DHW*
+  selects have translated options. The 2.xx *Last errors* list is translated
+  into the configured language when the value is built (restart or reload
+  after changing the language). State and option values change to lowercase
+  keys (`monday`, `setback`, `daymode`, `f05_outletfanfault`, `none` for "no
+  fault"); update automations or templates that compared against the old
+  text or call `select.select_option` with the old option names. A value that
+  is not in the table reads `unknown`, with the raw bytes in the
+  `register_raw` attribute.
+
+### Added
+
+- **Strict typing:** mypy checks the whole integration in strict mode.
+- **Documentation:** use cases and example automations
+  (`docs/automations.md`: fault notification, filter reminder, hot water
+  from PV surplus, ventilation boost, weekly backup), and README sections on
+  how data is updated and on known limitations.
+- **Event entities for a new fault and a filter change.** "Fault" fires
+  `fault` for every record that appears in the fault memory, with its code,
+  name, time and date; "Filter change" fires `filter_both`, `filter_up` or
+  `filter_down` when the heat pump starts asking for that filter change.
+  Both read data that is polled anyway.
+- **Repair issue for a drifted device clock.** Without automatic clock
+  sync, a heat pump clock that is off by more than a minute raises a repair
+  issue instead of a daily persistent notification. Its fix sets the clock
+  to Home Assistant's time and can turn on automatic sync; the issue goes
+  away by itself once the clock is right again.
+
+- **Party end time** (4.x/5.x, #185): the party register holds the start
+  and the end of the party; besides the start (now named *Party Start*) a
+  new *Party End* time entity shows and sets the end. Setting 00:00 as the
+  end means 24:00, as for the schedules. Writes match FHEM's
+  `set party-time HH:MM--HH:MM` byte for byte.
+
+- **Optional sub-devices** (#186): a new setting, *Split into sub-devices*,
+  groups the entities into sub-devices linked to the heat pump:
+  - heating circuit 1,
+  - heating circuit 2,
+  - hot water,
+  - ventilation,
+  - compressor,
+  - solar,
+  - cooling.
+
+  New setups have it on. Existing setups keep the single device until it is
+  switched on via Configure. Entity IDs stay the same, but displayed names
+  change, and automations that pick a device must be updated.
 
 ### Changed
 
+- **Firmware 7.59 uses the 5.39 register maps** instead of the 4.39 maps
+  that unknown firmware falls back to. Devices with 7.59 (e.g. LWZ 5) get the
+  5.39 entities after the update, including the cooling check at setup.
 - **Faster start: every block is read once.** Adding the sensors made each
   block be read a second time right after its first read; that second read
   per block is gone.
@@ -107,30 +160,11 @@ All notable changes to the THZ integration are documented here.
   host or serial device updates it, and a host or device that another THZ
   entry already uses is refused.
 
-### Added
-
-- **Party end time** (4.x/5.x, #185): the party register holds the start
-  and the end of the party; besides the start (now named *Party Start*) a
-  new *Party End* time entity shows and sets the end. Setting 00:00 as the
-  end means 24:00, as for the schedules. Writes match FHEM's
-  `set party-time HH:MM--HH:MM` byte for byte.
-
-- **Optional sub-devices** (#186): a new setting, *Split into sub-devices*,
-  groups the entities into sub-devices linked to the heat pump:
-  - heating circuit 1,
-  - heating circuit 2,
-  - hot water,
-  - ventilation,
-  - compressor,
-  - solar,
-  - cooling.
-
-  New setups have it on. Existing setups keep the single device until it is
-  switched on via Configure. Entity IDs stay the same, but displayed names
-  change, and automations that pick a device must be updated.
-
 ### Bug Fixes
 
+- **A temperature sensor that is not connected logged a warning.** The heat
+  pump reports -60.0 °C for it, which was logged as a corrupted response
+  after every start. It still reads as unknown, now without the warning.
 - **The climate entity fell back to HEAT right after selecting COOL.** Its
   mode followed the "cooling active" status bit, which is only set once the
   heat pump actually cools, so a temperature set in the meantime went to the
@@ -286,20 +320,6 @@ All notable changes to the THZ integration are documented here.
   (`ResetErrors`, a button) had their translations only under `select`, so
   Home Assistant showed them as "Heating Circuit 1 Number", "Hot Water
   Number" or just the device name. Existing entity IDs stay as they are.
-
-- **Sensors and selects showed English protocol names instead of translated
-  values** (e.g. *Wochentag* reading `Monday`): the weekday, season mode,
-  heating/DHW operating mode, program state and fault code sensors (plus the
-  new *Latest fault* sensor) are now enum sensors with translated states in
-  English and German, and the *Operating mode* and *Control valve DHW*
-  selects have translated options. The 2.xx *Last errors* list is translated
-  into the configured language when the value is built (restart or reload
-  after changing the language). State and option values change to lowercase
-  keys (`monday`, `setback`, `daymode`, `f05_outletfanfault`, `none` for "no
-  fault"); update automations or templates that compared against the old
-  text or call `select.select_option` with the old option names. A value that
-  is not in the table reads `unknown`, with the raw bytes in the
-  `register_raw` attribute.
 
 ## [0.6.0] – 2026-09-19
 
