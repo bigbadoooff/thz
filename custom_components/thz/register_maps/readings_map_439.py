@@ -201,6 +201,8 @@ REGISTER_MAP = {
         (" boosterDHW:", 16, 4, "hex", 1, {**_RUNTIME, "translation_key": "booster_runtime_dhw"}),
         (" boosterHeating:", 20, 4, "hex", 1, {**_RUNTIME, "translation_key": "booster_runtime_heating"}),
     ],
+    # Read-only: the controller refuses a SET of 0A05D1 (answer 01 05), even
+    # with the value its display just stored, so the write maps leave it out.
     "pxx0A05D1": [
         (
             "party-time:",

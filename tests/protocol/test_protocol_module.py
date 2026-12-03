@@ -60,6 +60,18 @@ def test_check_set_answer():
         protocol.check_set_answer(b"\x15")
 
 
+def test_write_refused_answer_from_a_device():
+    # Firmware 7.59 answering a SET of the party time (0A05D1) that wrote
+    # back the bytes its display had just stored (3D 38).
+    answer = bytes.fromhex("0105e60a05d11003")
+    assert protocol.frame_complete(answer)
+    with pytest.raises(
+        THZWriteRejectedError,
+        match=r"cannot be written over this interface \(answer 0105e60a05d11003\)",
+    ):
+        protocol.check_set_answer(answer)
+
+
 @pytest.mark.parametrize(
     ("hex_data", "complete"),
     [

@@ -36,13 +36,18 @@ Home Assistant was not running).
 
 - **Party time is read-only on firmware 4.x, 5.x and 7.x.** Setting *Party
   Time* or *Party Time End* failed with "Device rejected the write: unknown
-  answer 0105e60a05d11003": the controller does not accept writes to the
-  party register `0A05D1`, and FHEM does not offer them on these firmwares
-  either. The two time entities are gone; the *Party Time* sensor still
-  shows the party period. The leftover entities show as unavailable and can
+  answer 0105e60a05d11003". The controller refuses writes to the party
+  register `0A05D1` over the serial interface: on 7.59 it refused even the
+  value its display had just stored, and FHEM removed the setting in 2014
+  because it never worked. The two time entities are gone; set the party on
+  the heat pump's display. The *Party Time* sensor still shows the period
+  (`start--end`), which on 7.59 was confirmed against the display. The leftover entities show as unavailable and can
   be deleted. Backups that contain `party-time` restore everything else and
   list it as skipped. The poll-interval option for this block was
   mislabelled *Compressor Operating Hours* and is now *Party Time*.
+- **A clearer message when the heat pump refuses a write.** The answer
+  `01 05` now reads "the register cannot be written over this interface"
+  instead of "unknown answer".
 - **No more meaningless flow rate and compressor power readings on 7.59**
   (#286). On firmware 7.59 the registers `pxx0A033B` (`sFlowRate`) and
   `pxx0A069B` (`sComprRelPower`) both returned the same pair of unrelated

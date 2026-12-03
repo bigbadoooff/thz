@@ -395,6 +395,7 @@ _SET_ANSWERS = [
     _answer(b"\x01\x02"),  # CRC error in request
     _answer(b"\x01\x03"),  # command not known
     _answer(b"\x01\x04"),  # unknown register
+    _answer(b"\x01\x05", b"\x0a\x05\xd1"),  # write refused (7.59, party time)
     _answer(b"\x01\x99"),  # unknown header
 ]
 

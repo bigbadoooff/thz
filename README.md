@@ -459,6 +459,9 @@ serial/network connection to the heat pump is released.
   `pxxD1` layout), and the ventilation can only be shown, not started.
 - **Cooling:** passive cooling exists on 4.39 and 5.39; active cooling only
   on 5.x devices whose cooling hardware answers at setup.
+- **Party program** can only be set on the heat pump's display. The
+  controller refuses writes to the party register over the serial
+  interface; the *Party Time* sensor shows the period that is set.
 - **Hot water mode** follows the heat pump's time program and operating
   mode; the water heater sets the temperature, not the mode.
 - **Energy values and COP** need firmware 4.39 or newer.
