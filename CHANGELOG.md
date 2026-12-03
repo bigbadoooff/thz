@@ -25,6 +25,13 @@ Home Assistant was not running).
   (#286). New installations show only the reliable *Flow Rate*; existing
   entities stay as they are and can be disabled under the entity's
   settings.
+- **A party replacement in the automation examples.** Since the party
+  program can only be set at the display, `docs/automations.md` has a
+  script that runs the ventilation at the party fan stage for the party's
+  length (unscheduled ventilation, which ends by itself) and switches to day
+  mode, with a timer that switches back. It uses only parameters of the
+  4.39 maps, so it works on every 4.x, 5.x and 7.x firmware and on unknown
+  firmware; a test runs it on each of them.
 - **The README shows the Heat Pump Hydraulic Card**, whose `thz` preset
   draws the heat pump, hot water tank and heating circuit from this
   integration's entities.

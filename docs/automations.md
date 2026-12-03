@@ -16,6 +16,9 @@ them (`THZ 192.0.2.10` becomes `thz_192_0_2_10`). Look up your own IDs under
   system exports power, and lower it again afterwards.
 - **Ventilation on demand.** Start unscheduled ventilation at a high stage
   when the humidity in the bathroom rises (4.x/5.x).
+- **Party.** Keep the house in day mode and the ventilation at the party
+  stage for a few hours (4.x/5.x/7.x), since the heat pump's own party
+  program can only be set at its display.
 - **Keeping settings safe.** Back up all parameters before a service visit
   or a firmware update, and restore them afterwards.
 
@@ -122,6 +125,135 @@ automation:
         data:
           percentage: 100
 ```
+
+## Party: day mode and party ventilation for a few hours
+
+The heat pump's party program (party time in the display menu) cannot be set
+over the serial interface: the controller refuses the write. This replaces
+it with two settings the integration can write on every 4.x, 5.x and 7.x
+firmware, and on unknown firmware, which uses the 4.39 maps:
+
+- **Ventilation:** unscheduled ventilation at the heat pump's own party fan
+  stage (*Fan Stage Party*, `p99FanStageParty`), with its run time set to
+  the party length. The heat pump returns to its time program by itself
+  when the time is up, even if Home Assistant is not running then.
+- **Heating and hot water:** the operating mode switches to *Day mode* for
+  the party and back to the previous mode afterwards. A timer helper does
+  the switch back, so a restart of Home Assistant during the party does not
+  lose it.
+
+Firmware 2.x has no unscheduled ventilation; there only the operating mode
+part works.
+
+The run times of unscheduled ventilation (*Unscheduled Ventilation 1* to
+*3*) and *Fan Stage Party* are advanced parameters and disabled by default.
+Set **Entity visibility** to *Extended* (Settings → Devices & Services →
+THZ → Configure), or enable these entities one by one. Without *Fan Stage
+Party* the script uses stage 3.
+
+Create two helpers first (Settings → Devices & Services → Helpers, or YAML):
+
+```yaml
+timer:
+  thz_party:
+    name: "Heat pump party"
+    restore: true
+
+input_text:
+  thz_party_previous_mode:
+    name: "Heat pump mode before the party"
+```
+
+The script starts a party; `hours` can be up to 16 (the heat pump stores
+the run time in minutes, up to 1000). Starting it again during a party
+extends it from now.
+
+```yaml
+script:
+  thz_party:
+    alias: "Heat pump: start party"
+    fields:
+      hours:
+        description: "Length of the party in hours"
+        default: 4
+        selector:
+          number:
+            min: 0.25
+            max: 16
+            step: 0.25
+            unit_of_measurement: h
+    variables:
+      minutes: "{{ (hours * 60) | round(0) | int }}"
+      stage: >
+        {{ [[states('number.thz_192_0_2_10_fan_stage_party') | int(3), 1] | max, 3] | min }}
+    sequence:
+      # Remember the mode, unless a party already runs and set day mode.
+      - if:
+          - condition: state
+            entity_id: timer.thz_party
+            state: idle
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.thz_party_previous_mode
+            data:
+              value: "{{ states('select.thz_192_0_2_10_operating_mode') }}"
+      # Run time of the party stage, then start the ventilation at it.
+      - action: number.set_value
+        target:
+          entity_id: "number.thz_192_0_2_10_unscheduled_ventilation_{{ stage }}"
+        data:
+          value: "{{ minutes }}"
+      - action: fan.set_percentage
+        target:
+          entity_id: fan.thz_192_0_2_10_ventilation
+        data:
+          # The fan rounds up: 33 % is stage 1, 66 % stage 2, 100 % stage 3.
+          percentage: "{{ 100 if stage == 3 else stage * 33 }}"
+      - action: select.select_option
+        target:
+          entity_id: select.thz_192_0_2_10_operating_mode
+        data:
+          option: daymode
+      - action: timer.start
+        target:
+          entity_id: timer.thz_party
+        data:
+          duration: "{{ minutes * 60 }}"
+```
+
+The automation switches the mode back when the timer runs out or is
+cancelled (`timer.cancel` ends the party early; the ventilation then runs
+until its own time is up):
+
+```yaml
+automation:
+  - alias: "Heat pump: end party"
+    triggers:
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.thz_party
+      - trigger: event
+        event_type: timer.cancelled
+        event_data:
+          entity_id: timer.thz_party
+    actions:
+      - action: select.select_option
+        target:
+          entity_id: select.thz_192_0_2_10_operating_mode
+        data:
+          option: >
+            {% set mode = states('input_text.thz_party_previous_mode') %}
+            {{ mode if mode not in ['', 'unknown', 'unavailable', 'daymode']
+               else 'automatic' }}
+```
+
+With the split into sub-devices on (the default for new installations), the
+ventilation entities carry the sub-device in their IDs:
+`fan.thz_192_0_2_10_ventilation_ventilation`,
+`number.thz_192_0_2_10_ventilation_fan_stage_party` and
+`number.thz_192_0_2_10_ventilation_unscheduled_ventilation_1` to `_3`.
 
 ## Weekly parameter backup
 

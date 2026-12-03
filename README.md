@@ -462,6 +462,8 @@ serial/network connection to the heat pump is released.
 - **Party program** can only be set on the heat pump's display. The
   controller refuses writes to the party register over the serial
   interface; the *Party Time* sensor shows the period that is set.
+  [docs/automations.md](docs/automations.md#party-day-mode-and-party-ventilation-for-a-few-hours)
+  has a script that does the same with day mode and the party fan stage.
 - **Hot water mode** follows the heat pump's time program and operating
   mode; the water heater sets the temperature, not the mode.
 - **Energy values and COP** need firmware 4.39 or newer.
