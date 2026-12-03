@@ -4,7 +4,12 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
-## [Unreleased]
+## [0.7.2] – 2026-12-03
+
+This release also contains everything from
+[0.7.2-beta.1](https://github.com/bigbadoooff/thz/releases/tag/v0.7.2-beta.1)
+(fault memory read as a ring buffer, fault events for faults stored while
+Home Assistant was not running).
 
 ### Changes
 
@@ -50,12 +55,69 @@ All notable changes to the THZ integration are documented here.
   under `docs/`: entities, fault memory, services, configuration,
   firmware, troubleshooting, the heating control (formulas and background)
   and the advisor, each linked from the README.
+- **The two flow rate sensors have their own names** (#286). *Flow Rate*
+  (`flowRate` in `pxxFB`) is the water flow through the unit: about
+  14 l/min with the heating circuit pump, about 26 l/min with the hot
+  water pump, 0 when both stand. It keeps the translation key `flow_rate`.
+  The single-register reading `sFlowRate` (`pxx0A033B`) is now *Flow Rate
+  (Sensor)* with the key `flow_rate_sensor`, so dashboards and cards that
+  look entities up by translation key find the right one. Both keep their
+  entity IDs and history.
+- **Flow Rate (Sensor) is disabled by default** on 5.09, 5.39 and 7.09
+  (#286). New installations show only the reliable *Flow Rate*; existing
+  entities stay as they are and can be disabled under the entity's
+  settings.
+- **A party replacement in the automation examples.** Since the party
+  program can only be set at the display, `docs/automations.md` has a
+  script that runs the ventilation at the party fan stage for the party's
+  length (unscheduled ventilation, which ends by itself) and switches to day
+  mode, with a timer that switches back. It uses only parameters of the
+  4.39 maps, so it works on every 4.x, 5.x and 7.x firmware and on unknown
+  firmware; a test runs it on each of them.
+- **Ventilation settings used day-to-day are visible by default.** The run
+  times of unscheduled ventilation (p43–p46), *Start Unscheduled
+  Ventilation* and *Fan Stage Party* are no longer counted as advanced
+  parameters, so the party example works right after setup. Installations
+  where they are disabled can enable them under the entity's settings.
+- **The README shows the Heat Pump Hydraulic Card**, whose `thz` preset
+  draws the heat pump, hot water tank and heating circuit from this
+  integration's entities.
 - **The manual hot water setpoint goes up to 65 °C** on firmware 4.x, 5.x
   and 7.x. *DHW Temperature Manual* (`p11DHWsetManualTemp`) stopped at
   55 °C; the range is now 10-65 °C.
 
 ### Bug Fixes
 
+- **New installations keep advanced parameters hidden.** With the
+  *Default* entity visibility, setup created the advanced parameters
+  (p13 and higher, e.g. airflows, passive cooling, pump rates, frost
+  protection) disabled and then enabled them again, followed by a reload
+  of the integration: the check against the entity registry did not
+  recognise the parameter name inside the unique ID. New installations now
+  get them disabled, as documented, and set up without the extra reload.
+  Existing installations keep their entities as they are until the entity
+  visibility is changed in the options.
+- **Party time is read-only on firmware 4.x, 5.x and 7.x.** Setting *Party
+  Time* or *Party Time End* failed with "Device rejected the write: unknown
+  answer 0105e60a05d11003". The controller refuses writes to the party
+  register `0A05D1` over the serial interface: on 7.59 it refused even the
+  value its display had just stored, and FHEM removed the setting in 2014
+  because it never worked. The two time entities are gone; set the party on
+  the heat pump's display. The *Party Time* sensor still shows the period
+  (`start--end`), which on 7.59 was confirmed against the display. The leftover entities show as unavailable and can
+  be deleted. Backups that contain `party-time` restore everything else and
+  list it as skipped. The poll-interval option for this block was
+  mislabelled *Compressor Operating Hours* and is now *Party Time*.
+- **A clearer message when the heat pump refuses a write.** The answer
+  `01 05` now reads "the register cannot be written over this interface"
+  instead of "unknown answer".
+- **No more meaningless flow rate and compressor power readings on 7.59**
+  (#286). On firmware 7.59 the registers `pxx0A033B` (`sFlowRate`) and
+  `pxx0A069B` (`sComprRelPower`) both returned the same pair of unrelated
+  raw values (about 17 and 220-240), whatever the pumps and the compressor
+  did. Both are no longer polled on 7.59; their entities become
+  unavailable and can be removed. *Flow Rate* (`pxxFB`) and *Heating
+  Relative Power* (`pxx0A069A`) are unaffected.
 - **The compressor sensor follows the display** (#269). On some firmware,
   such as 7.02, the compressor bit of `pxxFB` stayed on while the
   compressor was off. The *Compressor* binary sensor now reads the bit of

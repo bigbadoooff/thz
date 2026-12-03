@@ -285,6 +285,21 @@ def get_write_group_for_key(key: str) -> str:
     return "advanced"
 
 
+# Ventilation settings that the p13+ rule would class as advanced, but that
+# users set day-to-day: the run time of unscheduled ventilation per stage,
+# its start, and the party fan stage (lower-case parameter names).
+ALWAYS_SHOWN_PARAMETERS: frozenset[str] = frozenset(
+    {
+        "p43unschedvent3",
+        "p44unschedvent2",
+        "p45unschedvent1",
+        "p46unschedvent0",
+        "p99startunschedvent",
+        "p99fanstageparty",
+    }
+)
+
+
 def _classify_hidden_category(entity_name: str) -> str | None:
     """Classify entity_name into a hiding category, or None if never hidden.
 
@@ -320,6 +335,9 @@ def _classify_hidden_category(entity_name: str) -> str | None:
     # Time plan/program entities
     if "program" in name_lower:
         return "schedule"
+
+    if name_lower in ALWAYS_SHOWN_PARAMETERS:
+        return None
 
     # Advanced technical parameters: p13-p99 which are technical settings
     # that most users don't need to adjust

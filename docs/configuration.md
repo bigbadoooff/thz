@@ -26,7 +26,9 @@ To keep the first setup clear, these entities are hidden by default:
 - **Time plan/programme entities**: schedule entities (`programDHW_*`,
   `programHC1_*`)
 - **Advanced technical parameters**: parameters like gradient, hysteresis,
-  integral components (typically p13 and higher)
+  integral components (typically p13 and higher). The run times of
+  unscheduled ventilation (p43–p46), *Start Unscheduled Ventilation* and
+  *Fan Stage Party* stay visible, since they are set day-to-day.
 - **HC2 (Heating Circuit 2) entities**: only needed with a second heating
   circuit, including HC2's own schedule entities (`programHC2_*`)
 

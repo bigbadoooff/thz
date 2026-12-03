@@ -108,6 +108,13 @@ def frame_complete(data: bytes | bytearray, min_length: int = ANSWER_MIN) -> boo
     return run % 2 == 1
 
 
+# Answer to a SET of a register the device reads but does not let the serial
+# interface write: header 01 05 with the checksum and the command echo, e.g.
+# 01 05 E6 0A 05 D1 10 03 for the party time on firmware 7.59, also when the
+# value written is the one the display had just stored. FHEM's THZ_decode
+# does not name it ("new unknown answer").
+HEADER_WRITE_REFUSED = b"\x01\x05"
+
 # Error headers that mean the exchange went wrong, not the request.
 _TRANSIENT_HEADERS = (b"\x01\x01", b"\x01\x02")
 
@@ -181,5 +188,10 @@ def check_set_answer(raw: bytes) -> None:
         if decode_response(raw) is not None:
             return
         raise THZWriteRejectedError("Device rejected the write: CRC error in answer")
+    if header == HEADER_WRITE_REFUSED:
+        raise THZWriteRejectedError(
+            "Device rejected the write: the register cannot be written over "
+            f"this interface (answer {answer.hex()})"
+        )
     reason = _ERROR_HEADERS.get(header, f"unknown answer {answer.hex()}")
     raise THZWriteRejectedError(f"Device rejected the write: {reason}")
