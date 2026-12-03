@@ -145,11 +145,7 @@ firmware, and on unknown firmware, which uses the 4.39 maps:
 Firmware 2.x has no unscheduled ventilation; there only the operating mode
 part works.
 
-The run times of unscheduled ventilation (*Unscheduled Ventilation 1* to
-*3*) and *Fan Stage Party* are advanced parameters and disabled by default.
-Set **Entity visibility** to *Extended* (Settings → Devices & Services →
-THZ → Configure), or enable these entities one by one. Without *Fan Stage
-Party* the script uses stage 3.
+If you disabled *Fan Stage Party*, the script uses stage 3.
 
 Create two helpers first (Settings → Devices & Services → Helpers, or YAML):
 

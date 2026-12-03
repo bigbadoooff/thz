@@ -4,7 +4,7 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
-## [0.7.2] – 2026-11-24
+## [0.7.2] – 2026-12-03
 
 This release also contains everything from
 [0.7.2-beta.1](https://github.com/bigbadoooff/thz/releases/tag/v0.7.2-beta.1)
@@ -32,6 +32,11 @@ Home Assistant was not running).
   mode, with a timer that switches back. It uses only parameters of the
   4.39 maps, so it works on every 4.x, 5.x and 7.x firmware and on unknown
   firmware; a test runs it on each of them.
+- **Ventilation settings used day-to-day are visible by default.** The run
+  times of unscheduled ventilation (p43–p46), *Start Unscheduled
+  Ventilation* and *Fan Stage Party* are no longer counted as advanced
+  parameters, so the party example works right after setup. Installations
+  where they are disabled can enable them under the entity's settings.
 - **The README shows the Heat Pump Hydraulic Card**, whose `thz` preset
   draws the heat pump, hot water tank and heating circuit from this
   integration's entities.
@@ -41,6 +46,15 @@ Home Assistant was not running).
 
 ### Bug Fixes
 
+- **New installations keep advanced parameters hidden.** With the
+  *Default* entity visibility, setup created the advanced parameters
+  (p13 and higher, e.g. airflows, passive cooling, pump rates, frost
+  protection) disabled and then enabled them again, followed by a reload
+  of the integration: the check against the entity registry did not
+  recognise the parameter name inside the unique ID. New installations now
+  get them disabled, as documented, and set up without the extra reload.
+  Existing installations keep their entities as they are until the entity
+  visibility is changed in the options.
 - **Party time is read-only on firmware 4.x, 5.x and 7.x.** Setting *Party
   Time* or *Party Time End* failed with "Device rejected the write: unknown
   answer 0105e60a05d11003". The controller refuses writes to the party

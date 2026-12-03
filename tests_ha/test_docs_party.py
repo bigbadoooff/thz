@@ -17,11 +17,7 @@ from homeassistant.util.yaml import parse_yaml
 import pytest
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.thz.const import (
-    CONF_ENTITY_VISIBILITY,
-    CONF_SPLIT_DEVICES,
-    ENTITY_VISIBILITY_EXTENDED,
-)
+from custom_components.thz.const import CONF_SPLIT_DEVICES
 from custom_components.thz.parameter_poller import SUBSCRIBE_DELAY
 
 from .common import setup_entry
@@ -56,14 +52,8 @@ async def test_party_example(
         bytes.fromhex(OPMODE): AUTOMATIC,
         bytes.fromhex(FAN_STAGE_PARTY): bytes.fromhex("0002"),
     }
-    # As the document asks: advanced parameters enabled.
-    await setup_entry(
-        hass,
-        **{
-            CONF_SPLIT_DEVICES: False,
-            CONF_ENTITY_VISIBILITY: ENTITY_VISIBILITY_EXTENDED,
-        },
-    )
+    # Default entity visibility: the example works right after setup.
+    await setup_entry(hass, **{CONF_SPLIT_DEVICES: False})
     # The poller reads the subscribed registers shortly after setup.
     freezer.tick(SUBSCRIBE_DELAY + 1)
     async_fire_time_changed(hass)

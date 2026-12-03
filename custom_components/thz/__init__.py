@@ -421,10 +421,11 @@ def _entity_should_be_hidden(
 ) -> bool:
     """Determine whether an existing registry entity should be hidden.
 
-    Checks both the unique_id and the display/original name against the
-    visibility classifier, plus a legacy raw "program" substring check on
-    the unique_id (kept for backward compatibility with entities registered
-    before the name-based classifier existed).
+    Checks the unique_id, the parameter name at its end and the
+    display/original name against the visibility classifier, plus a legacy
+    raw "program" substring check on the unique_id (kept for backward
+    compatibility with entities registered before the name-based classifier
+    existed).
 
     Args:
         uid: The entity's unique_id, lower-cased.
@@ -438,8 +439,12 @@ def _entity_should_be_hidden(
         # name, so the classifier below would miss it; it is gated purely by
         # enable_hc2 like every other HC2 entity.
         return not enable_hc2
-    if should_hide_entity(uid, visibility, enable_hc2) or should_hide_entity(
-        name, visibility, enable_hc2
+    # The parameter name ends the unique_id (e.g. "..._set_0a0574_p43unschedvent3");
+    # rules that look at the start of a name (p13 and above) only see it there.
+    parameter = uid.rsplit("_", 1)[-1]
+    if any(
+        should_hide_entity(text, visibility, enable_hc2)
+        for text in (uid, name, parameter)
     ):
         return True
     # Schedules are hidden in both "default" and "extended" tiers; this
