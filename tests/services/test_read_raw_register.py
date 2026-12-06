@@ -358,3 +358,97 @@ class TestReadRawRegisterService:
         for cmd in invalid_commands:
             with pytest.raises(ValueError):
                 bytes.fromhex(cmd)
+
+    @staticmethod
+    def _set_options(mock_hass, options_by_entry):
+        """Give the fake config entries the given options, by entry id."""
+        build = mock_hass.config_entries.async_entries.side_effect
+
+        def _with_options(domain):
+            entries = build(domain)
+            for entry in entries:
+                entry.options = options_by_entry.get(entry.entry_id, {})
+            return entries
+
+        mock_hass.config_entries.async_entries.side_effect = _with_options
+
+    @pytest.mark.asyncio
+    async def test_read_raw_register_notification_off(self, mock_hass, mock_device):
+        """With the option off the result is returned without a notification."""
+        from custom_components.thz import notify
+        from custom_components.thz.const import CONF_RAW_REGISTER_NOTIFICATIONS
+        from custom_components.thz.services import async_setup_services
+
+        create = notify.persistent_notification.async_create
+        create.reset_mock()
+        mock_hass.data[DOMAIN]["test_entry"] = {"device": mock_device}
+        self._set_options(
+            mock_hass, {"test_entry": {CONF_RAW_REGISTER_NOTIFICATIONS: False}}
+        )
+        mock_device.async_execute = AsyncMock(return_value=b"\x01\x02")
+
+        async_setup_services(mock_hass)
+        handler = self._handler_for(mock_hass, "read_raw_register")
+        call = MagicMock()
+        call.data = {"command": "FB"}
+
+        result = await handler(call)
+
+        assert result["hex"] == "0102"
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_read_raw_register_error_notification_off(
+        self, mock_hass, mock_device
+    ):
+        """With the option off a failed read still raises, without a notification."""
+        from custom_components.thz import notify
+        from custom_components.thz.const import CONF_RAW_REGISTER_NOTIFICATIONS
+        from custom_components.thz.services import async_setup_services
+
+        create = notify.persistent_notification.async_create
+        create.reset_mock()
+        mock_hass.data[DOMAIN]["test_entry"] = {"device": mock_device}
+        self._set_options(
+            mock_hass, {"test_entry": {CONF_RAW_REGISTER_NOTIFICATIONS: False}}
+        )
+        mock_device.async_execute = AsyncMock(side_effect=THZConnectionError("gone"))
+
+        async_setup_services(mock_hass)
+        handler = self._handler_for(mock_hass, "read_raw_register")
+        call = MagicMock()
+        call.data = {"command": "FB"}
+
+        with pytest.raises(HomeAssistantError):
+            await handler(call)
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_read_raw_register_notification_follows_target_entry(
+        self, mock_hass, mock_device
+    ):
+        """The option of the entry named by entry_id decides."""
+        from custom_components.thz import notify
+        from custom_components.thz.const import CONF_RAW_REGISTER_NOTIFICATIONS
+        from custom_components.thz.services import async_setup_services
+
+        create = notify.persistent_notification.async_create
+        mock_hass.data[DOMAIN]["entry_a"] = {"device": mock_device}
+        mock_hass.data[DOMAIN]["entry_b"] = {"device": mock_device}
+        self._set_options(
+            mock_hass, {"entry_a": {CONF_RAW_REGISTER_NOTIFICATIONS: False}}
+        )
+        mock_device.async_execute = AsyncMock(return_value=b"\x01\x02")
+
+        async_setup_services(mock_hass)
+        handler = self._handler_for(mock_hass, "read_raw_register")
+
+        create.reset_mock()
+        call = MagicMock()
+        call.data = {"command": "FB", "entry_id": "entry_a"}
+        await handler(call)
+        create.assert_not_called()
+
+        call.data = {"command": "FB", "entry_id": "entry_b"}
+        await handler(call)
+        create.assert_called_once()

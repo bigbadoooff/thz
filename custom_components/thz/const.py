@@ -97,6 +97,13 @@ ENTITY_ID_STYLE_LABELS: dict[str, str] = {
 # newly disabled) to match the new one. An entity a user has
 # manually toggled by hand is left alone either way.
 CONF_ENTITY_VISIBILITY = "entity_visibility"
+
+# Options-flow setting: post the results of the raw register services
+# (read_raw_register, scan_raw_registers) as persistent notifications. The
+# services return their results either way; callers that use the response,
+# such as dashboard cards, can turn the notifications off.
+CONF_RAW_REGISTER_NOTIFICATIONS = "raw_register_notifications"
+DEFAULT_RAW_REGISTER_NOTIFICATIONS = True
 ENTITY_VISIBILITY_DEFAULT = "default"
 ENTITY_VISIBILITY_EXTENDED = "extended"
 ENTITY_VISIBILITY_ALL = "all"
