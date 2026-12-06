@@ -348,7 +348,8 @@
           "advisor_power_el_entity": "Electric power sensor (external)",
           "advisor_power_heat_entity": "Heating power sensor (external)",
           "advisor_flow_rate_entity": "Flow rate sensor (external)",
-          "advisor_flow_rate": "Fixed flow rate"
+          "advisor_flow_rate": "Fixed flow rate",
+          "raw_register_notifications": "Show raw register results as notifications"
         },
         "data_description": {
           "advisor_kp": "Menu value P component of the heating control.",
@@ -361,7 +362,8 @@
           "advisor_power_el_entity": "Optional: a meter of the heat pump's electric power (W or kW) used instead of its own value, for example a more accurate energy meter.",
           "advisor_power_heat_entity": "Optional: a heat meter (W or kW) used instead of the heat pump's own heating power.",
           "advisor_flow_rate_entity": "Optional: heating-circuit flow rate (l/h, l/min or m³/h). Without a heating power value, the heating power is computed as flow rate × 1.163 Wh/(l·K) × (flow − return temperature).",
-          "advisor_flow_rate": "Used for that calculation when no flow-rate sensor is available; 0 = none. An approximation for a pump running at constant speed."
+          "advisor_flow_rate": "Used for that calculation when no flow-rate sensor is available; 0 = none. An approximation for a pump running at constant speed.",
+          "raw_register_notifications": "Post the results of read_raw_register and scan_raw_registers (and their errors) as persistent notifications. The services return their results either way; turn this off when a dashboard card or an automation reads registers regularly."
         }
       }
     }

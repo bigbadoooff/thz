@@ -368,3 +368,21 @@ def test_advisor_settings_power_sources():
     assert s.flow_rate_entity is None
     assert s.flow_rate_lph == 1500.0
     assert advisor_settings({}).flow_rate_lph is None
+
+
+def test_options_schema_has_the_raw_notification_switch(options_flow_module):
+    from custom_components.thz.const import CONF_RAW_REGISTER_NOTIFICATIONS
+
+    vol = sys.modules["voluptuous"]
+    vol.Required.reset_mock()
+    options_flow_module.options_schema({CONF_RAW_REGISTER_NOTIFICATIONS: False})
+    assert any(
+        c.args == (CONF_RAW_REGISTER_NOTIFICATIONS,) and c.kwargs == {"default": False}
+        for c in vol.Required.call_args_list
+    )
+    vol.Required.reset_mock()
+    options_flow_module.options_schema({})
+    assert any(
+        c.args == (CONF_RAW_REGISTER_NOTIFICATIONS,) and c.kwargs == {"default": True}
+        for c in vol.Required.call_args_list
+    )

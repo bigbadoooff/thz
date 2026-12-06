@@ -14,7 +14,11 @@ from typing import cast
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from ..const import DOMAIN
+from ..const import (
+    CONF_RAW_REGISTER_NOTIFICATIONS,
+    DEFAULT_RAW_REGISTER_NOTIFICATIONS,
+    DOMAIN,
+)
 from ..exceptions import DEVICE_ERRORS
 from ..notify import async_notify
 from ..value_codec import decode_raw_value
@@ -29,6 +33,25 @@ _LOGGER = logging.getLogger(__name__)
 
 # Hex dump formatting constants
 BYTES_PER_HEX_LINE = 16  # Number of bytes to display per line in hex dumps
+
+
+def _raw_notifications_enabled(hass: HomeAssistant, entry_id: str | None) -> bool:
+    """Whether the raw register services post their results as notifications.
+
+    Follows the option of the target entry, or of the only THZ entry when
+    no entry_id is given. When the entry can't be determined (the call then
+    fails anyway), the default applies.
+    """
+    entries = hass.config_entries.async_entries(DOMAIN)
+    if entry_id:
+        entries = [entry for entry in entries if entry.entry_id == entry_id]
+    if len(entries) != 1:
+        return DEFAULT_RAW_REGISTER_NOTIFICATIONS
+    return bool(
+        entries[0].options.get(
+            CONF_RAW_REGISTER_NOTIFICATIONS, DEFAULT_RAW_REGISTER_NOTIFICATIONS
+        )
+    )
 
 
 def _expand_scan_pattern(pattern: str) -> list[str]:
@@ -199,6 +222,7 @@ async def async_handle_read_raw_register(
     # Same forms as a block name: "FB", "pxxFB", "0xFB".
     command_str = _normalize_block_name(call.data.get("command", ""))[3:]
     requested_entry_id: str | None = call.data.get("entry_id")
+    notify = _raw_notifications_enabled(hass, requested_entry_id)
 
     # Validate hex string
     try:
@@ -207,12 +231,13 @@ async def async_handle_read_raw_register(
         error_msg = f"Invalid hex command: {command_str} - {err}"
         _LOGGER.warning(error_msg)
         # Create persistent notification for the error
-        async_notify(
-            hass,
-            title="THZ Raw Register Read Error",
-            message=error_msg,
-            notification_id=f"thz_raw_{command_str}",
-        )
+        if notify:
+            async_notify(
+                hass,
+                title="THZ Raw Register Read Error",
+                message=error_msg,
+                notification_id=f"thz_raw_{command_str}",
+            )
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="invalid_hex_command",
@@ -226,12 +251,13 @@ async def async_handle_read_raw_register(
     except (ServiceValidationError, HomeAssistantError) as err:
         error_msg = str(err)
         _LOGGER.exception(error_msg)
-        async_notify(
-            hass,
-            title="THZ Raw Register Read Error",
-            message=error_msg,
-            notification_id=f"thz_raw_{command_str}",
-        )
+        if notify:
+            async_notify(
+                hass,
+                title="THZ Raw Register Read Error",
+                message=error_msg,
+                notification_id=f"thz_raw_{command_str}",
+            )
         raise
     device = entry_data.device
 
@@ -259,12 +285,13 @@ async def async_handle_read_raw_register(
             f"Formatted:\n{formatted}"
         )
 
-        async_notify(
-            hass,
-            title=f"THZ Raw Register Read: {command_str}",
-            message=notification_message,
-            notification_id=f"thz_raw_{command_str}",
-        )
+        if notify:
+            async_notify(
+                hass,
+                title=f"THZ Raw Register Read: {command_str}",
+                message=notification_message,
+                notification_id=f"thz_raw_{command_str}",
+            )
 
         # Return service response
         return {
@@ -278,12 +305,13 @@ async def async_handle_read_raw_register(
     except DEVICE_ERRORS as err:
         error_msg = f"Error reading register {command_str}: {err}"
         _LOGGER.error(error_msg, exc_info=True)
-        async_notify(
-            hass,
-            title="THZ Raw Register Read Error",
-            message=error_msg,
-            notification_id=f"thz_raw_{command_str}",
-        )
+        if notify:
+            async_notify(
+                hass,
+                title="THZ Raw Register Read Error",
+                message=error_msg,
+                notification_id=f"thz_raw_{command_str}",
+            )
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="raw_read_failed",
@@ -303,6 +331,7 @@ async def async_handle_scan_raw_registers(
     decode_values = bool(call.data.get("decode_values", False))
     max_results = int(call.data.get("max_results", 65535))
     preview_limit = int(call.data.get("preview_limit", 20))
+    notify = _raw_notifications_enabled(hass, requested_entry_id)
 
     commands, scan_mode = _resolve_scan_commands(pattern, start, end, max_results)
 
@@ -382,12 +411,13 @@ async def async_handle_scan_raw_registers(
     if preview_limit != 0 and len(results) > preview_limit:
         preview_lines.append(f"... and {len(results) - preview_limit} more")
 
-    async_notify(
-        hass,
-        title=f"THZ Raw Register Scan ({scan_mode})",
-        message="\n".join(preview_lines),
-        notification_id=f"thz_scan_{scan_mode.replace(':', '_')}",
-    )
+    if notify:
+        async_notify(
+            hass,
+            title=f"THZ Raw Register Scan ({scan_mode})",
+            message="\n".join(preview_lines),
+            notification_id=f"thz_scan_{scan_mode.replace(':', '_')}",
+        )
 
     return cast("ServiceResponse", response)
 
