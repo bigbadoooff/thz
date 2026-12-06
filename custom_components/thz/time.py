@@ -7,11 +7,15 @@ import logging
 
 from homeassistant.components.time import TimeEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_platform
+import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+import voluptuous as vol
 
 from .base_entity import THZBaseEntity, THZParameterEntity
 from .const import (
+    DOMAIN,
     TIME_VALUE_UNSET,
 )
 from .devices import assign_subdevices
@@ -275,6 +279,21 @@ async def async_setup_entry(
         "async_clear_value",
     )
 
+    # A schedule slot's start and end share one register. time.set_value
+    # and clear_value change one of the two bytes, so creating, moving or
+    # clearing a whole slot would pass through a half-set slot, which the
+    # heat pump can refuse. These write both bytes in one device write.
+    platform.async_register_entity_service(
+        "set_schedule_slot",
+        {vol.Required("start"): cv.time, vol.Required("end"): cv.time},
+        "async_set_schedule_slot",
+    )
+    platform.async_register_entity_service(
+        "clear_schedule_slot",
+        {},
+        "async_clear_schedule_slot",
+    )
+
 
 class THZTime(THZParameterEntity, TimeEntity):
     """Time entity for THZ devices."""
@@ -414,6 +433,22 @@ class THZTime(THZParameterEntity, TimeEntity):
         self._attr_native_value = None
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms
         await self._async_after_write()
+
+    async def async_set_schedule_slot(self, start: time, end: time) -> None:
+        """Refuse ``thz.set_schedule_slot``: this time is not a schedule slot."""
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="not_a_schedule_slot",
+            translation_placeholders={"name": str(self.name)},
+        )
+
+    async def async_clear_schedule_slot(self) -> None:
+        """Refuse ``thz.clear_schedule_slot``: this time is not a schedule slot."""
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="not_a_schedule_slot",
+            translation_placeholders={"name": str(self.name)},
+        )
 
 
 class THZScheduleTime(THZBaseEntity, TimeEntity):
@@ -579,6 +614,56 @@ class THZScheduleTime(THZBaseEntity, TimeEntity):
 
         with raise_write_errors(self.name):
             await self._async_write_quarters(TIME_VALUE_UNSET)
+
+        self._attr_native_value = None
+        self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()
+
+    async def async_set_schedule_slot(self, start: time, end: time) -> None:
+        """Write start and end of this schedule slot in one device write.
+
+        Exposed as the ``thz.set_schedule_slot`` entity service; the start
+        and the end entity of a slot both target the same register. FHEM's
+        "7prog" set also writes both times in one telegram (THZ_Set in
+        docs/legacy/00_THZ.pm). An end of 00:00 is stored as 24:00, as for
+        ``time.set_value``.
+        """
+        start_num = time_to_quarters(start)
+        end_num = time_to_quarters(end, is_end_time=True)
+        _LOGGER.debug(
+            "Setting schedule slot %s to %s--%s (%s/%s quarters)",
+            self.name,
+            start,
+            end,
+            start_num,
+            end_num,
+        )
+
+        with raise_write_errors(self.name):
+            await async_update_parameter(
+                self._device, self._entry, {0: start_num, 1: end_num}
+            )
+
+        own = start_num if self._time_type == "start" else end_num
+        self._attr_native_value = quarters_to_time(own)
+        self.async_write_ha_state()  # Optimistically update UI; next poll confirms
+        await self._async_after_write()
+
+    async def async_clear_schedule_slot(self) -> None:
+        """Clear start and end of this schedule slot in one device write.
+
+        Exposed as the ``thz.clear_schedule_slot`` entity service. Unlike
+        ``thz.clear_value``, which clears only this entity's half, both
+        bytes become the device's "unset" sentinel together.
+        """
+        _LOGGER.debug("Clearing schedule slot %s to unset", self.name)
+
+        with raise_write_errors(self.name):
+            await async_update_parameter(
+                self._device,
+                self._entry,
+                {0: TIME_VALUE_UNSET, 1: TIME_VALUE_UNSET},
+            )
 
         self._attr_native_value = None
         self.async_write_ha_state()  # Optimistically update UI; next poll confirms

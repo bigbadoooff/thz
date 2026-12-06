@@ -3136,6 +3136,9 @@
     },
     "backup_firmware_mismatch": {
       "message": "Die Sicherung stammt von Firmware {backup}, die Wärmepumpe hat {device}. Parameter können sich zwischen Firmwares unterscheiden; mit „Andere Firmware erlauben“ wird sie trotzdem wiederhergestellt."
+    },
+    "not_a_schedule_slot": {
+      "message": "{name} ist kein Zeitprogramm-Slot. Bitte die Start- oder Endzeit-Entität eines Heiz-, Warmwasser- oder Lüfterprogramm-Slots wählen."
     }
   },
   "issues": {
