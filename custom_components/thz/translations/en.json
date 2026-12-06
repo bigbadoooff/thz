@@ -3136,6 +3136,9 @@
     },
     "backup_firmware_mismatch": {
       "message": "The backup is from firmware {backup}, the heat pump runs {device}. Parameters can differ between firmwares; turn on \"Allow other firmware\" to restore it anyway."
+    },
+    "not_a_schedule_slot": {
+      "message": "{name} is not a schedule slot. Target the start or end entity of a heating, hot water or fan program slot."
     }
   },
   "issues": {

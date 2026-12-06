@@ -183,7 +183,16 @@ class TestClearValueServiceRegistration:
 
         await async_setup_entry(hass, config_entry, async_add_entities)
 
-        platform_mock.async_register_entity_service.assert_called_once_with(
+        platform_mock.async_register_entity_service.assert_any_call(
             "clear_value", {}, "async_clear_value"
         )
+        registered = {
+            c.args[0]: c.args[2]
+            for c in platform_mock.async_register_entity_service.call_args_list
+        }
+        assert registered == {
+            "clear_value": "async_clear_value",
+            "set_schedule_slot": "async_set_schedule_slot",
+            "clear_schedule_slot": "async_clear_schedule_slot",
+        }
         async_add_entities.assert_called_once()

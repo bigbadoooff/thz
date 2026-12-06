@@ -68,6 +68,35 @@ Clears a time or schedule start/end entity back to the device's own "unset"
 state, as clearing the slot at the heat pump's menu does. `time.set_value`
 cannot do this, since it needs a real time.
 
+## `thz.set_schedule_slot` and `thz.clear_schedule_slot`
+
+A program slot's start and end share one register. `time.set_value` and
+`thz.clear_value` change only the targeted half and keep the other as read
+from the device. To create an unset slot that way, the first write would
+leave a half-set slot (a time plus "unset"), and the heat pump can refuse
+it: on an LWZ 403 SOL with firmware 4.39, writes into an unset slot were
+rejected with "register cannot be written over this interface".
+
+`thz.set_schedule_slot` writes both times in one device write, as FHEM's
+"7prog" set does. Target the start or the end entity of the slot:
+
+```yaml
+action: thz.set_schedule_slot
+target:
+  entity_id: time.thz_192_0_2_10_hc1_program_monday_2_start
+data:
+  start: "13:00:00"
+  end: "15:00:00"   # 00:00 is stored as 24:00, end of day
+```
+
+`thz.clear_schedule_slot` clears both times of the slot in one write.
+Targeting a time that is not a schedule slot raises an error.
+
+The individual weekday registers are the ones the firmware runs. The
+Mo-Fr, Sa-So and Mo-So groups are entry shortcuts of the device's menu:
+the menu copies them into the days, but a write over the interface does
+not, so set the individual days.
+
 ## Parameter backup
 
 - `thz.backup_parameters` saves the current value of every writable

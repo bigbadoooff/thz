@@ -12,6 +12,47 @@ clear_value:
       domain: time
       integration: thz
 
+set_schedule_slot:
+  name: Set Schedule Slot
+  description: >
+    Write the start and the end of one program slot (heating, hot water or
+    fan schedule) in a single device write. Target the slot's start or end
+    entity. Unlike two time.set_value calls, the slot never passes through a
+    half-set state (one time plus "unset"), which the heat pump can refuse,
+    so this also turns an unset slot into a real one. An end of 00:00 is
+    stored as 24:00 (end of day). A start later than the end spans midnight.
+  target:
+    entity:
+      domain: time
+      integration: thz
+  fields:
+    start:
+      name: Start
+      description: Start of the slot (15-minute steps).
+      required: true
+      example: "13:00:00"
+      selector:
+        time:
+    end:
+      name: End
+      description: End of the slot (15-minute steps); 00:00 means end of day.
+      required: true
+      example: "15:00:00"
+      selector:
+        time:
+
+clear_schedule_slot:
+  name: Clear Schedule Slot
+  description: >
+    Clear the start and the end of one program slot to the device's "unset"
+    state in a single device write, as clearing the slot at the heat pump's
+    menu does. Target the slot's start or end entity. thz.clear_value clears
+    only the targeted half.
+  target:
+    entity:
+      domain: time
+      integration: thz
+
 refresh_block:
   name: Refresh Block
   description: >
