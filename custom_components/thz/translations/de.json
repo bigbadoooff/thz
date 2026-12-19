@@ -348,7 +348,8 @@
           "advisor_power_el_entity": "Sensor elektrische Leistung (extern)",
           "advisor_power_heat_entity": "Sensor Heizleistung (extern)",
           "advisor_flow_rate_entity": "Sensor Volumenstrom (extern)",
-          "advisor_flow_rate": "Fester Volumenstrom"
+          "advisor_flow_rate": "Fester Volumenstrom",
+          "raw_register_notifications": "Ergebnisse der Raw-Register-Dienste als Benachrichtigung anzeigen"
         },
         "data_description": {
           "advisor_kp": "Menüwert P-Anteil der Heizungsregelung.",
@@ -361,7 +362,8 @@
           "advisor_power_el_entity": "Optional: ein Zähler der elektrischen Leistung der Wärmepumpe (W oder kW), der statt ihres eigenen Werts verwendet wird, z. B. ein genauerer Stromzähler.",
           "advisor_power_heat_entity": "Optional: ein Wärmemengenzähler (W oder kW), der statt der eigenen Heizleistung der Wärmepumpe verwendet wird.",
           "advisor_flow_rate_entity": "Optional: Volumenstrom des Heizkreises (l/h, l/min oder m³/h). Ohne Heizleistungswert wird die Heizleistung als Volumenstrom × 1,163 Wh/(l·K) × (Vorlauf − Rücklauf) berechnet.",
-          "advisor_flow_rate": "Wird für diese Berechnung genutzt, wenn kein Volumenstrom-Sensor vorhanden ist; 0 = keiner. Eine Näherung für eine Pumpe mit konstanter Drehzahl."
+          "advisor_flow_rate": "Wird für diese Berechnung genutzt, wenn kein Volumenstrom-Sensor vorhanden ist; 0 = keiner. Eine Näherung für eine Pumpe mit konstanter Drehzahl.",
+          "raw_register_notifications": "Zeigt die Ergebnisse (und Fehler) von read_raw_register und scan_raw_registers als dauerhafte Benachrichtigung an. Die Dienste geben ihre Ergebnisse in jedem Fall zurück; ausschalten, wenn eine Dashboard-Karte oder eine Automation regelmäßig Register liest."
         }
       }
     }

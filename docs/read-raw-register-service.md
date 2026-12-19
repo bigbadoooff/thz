@@ -17,7 +17,7 @@ The `thz.read_raw_register` service allows you to read raw register data from yo
 
 The result will appear in:
 - The service response (if your HA version supports service responses)
-- A persistent notification in your Home Assistant UI
+- A persistent notification in your Home Assistant UI (can be turned off, see below)
 - The Home Assistant log at INFO level
 
 ### Via YAML
@@ -74,6 +74,13 @@ A notification appears in Home Assistant with:
 - Data length
 - Full hex string
 - Formatted hex dump with offsets
+
+The notification can be turned off in **Settings → Devices & services → THZ
+→ Configure → Show raw register results as notifications**. Turn it off when
+a dashboard card or an automation calls `read_raw_register` regularly and uses
+the service response: otherwise every call leaves a notification behind. The
+switch also covers `scan_raw_registers` and the error notifications; the
+response, the log entries and the errors raised to the caller are unchanged.
 
 ### 3. Log Entry
 The full result is logged at INFO level:

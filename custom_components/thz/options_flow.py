@@ -1,7 +1,7 @@
-"""Options flow: the advisor's settings.
+"""Options flow: the advisor's settings and the raw-register notifications.
 
-The advisor only gives advice; none of these options is written to the
-heat pump.
+None of these options is written to the heat pump: the advisor only gives
+advice, and the notification switch only affects Home Assistant.
 """
 
 from __future__ import annotations
@@ -24,6 +24,10 @@ from .advisor_options import (
     DEFAULT_FIT_CONTROLLER,
     ENTITY_OPTIONS,
     NUMBER_OPTIONS,
+)
+from .const import (
+    CONF_RAW_REGISTER_NOTIFICATIONS,
+    DEFAULT_RAW_REGISTER_NOTIFICATIONS,
 )
 
 if TYPE_CHECKING:
@@ -60,11 +64,19 @@ def options_schema(options: Mapping[str, Any]) -> vol.Schema:
             default=options.get(CONF_ADVISOR_FIT_CONTROLLER, DEFAULT_FIT_CONTROLLER),
         )
     ] = BooleanSelector()
+    fields[
+        vol.Required(
+            CONF_RAW_REGISTER_NOTIFICATIONS,
+            default=options.get(
+                CONF_RAW_REGISTER_NOTIFICATIONS, DEFAULT_RAW_REGISTER_NOTIFICATIONS
+            ),
+        )
+    ] = BooleanSelector()
     return vol.Schema(fields)
 
 
 class THZOptionsFlow(config_entries.OptionsFlow):
-    """Edit the advisor options of a THZ config entry."""
+    """Edit the options of a THZ config entry."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
