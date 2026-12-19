@@ -39,6 +39,9 @@ _DECODE_ATTEMPTS = 2
 # cooling probe, each read with its one retry.
 _INITIALIZE_TIMEOUT = 30.0
 
+# HC1 cooling switch, then cooling HC total energy counter.
+_COOLING_PROBE_COMMANDS = ("0B0287", "0A0648")
+
 
 class THZDevice:
     """Represents the connection to the THZ heat pump."""
@@ -52,6 +55,7 @@ class THZDevice:
         baudrate: int = const.DEFAULT_BAUDRATE,
         read_timeout: float = const.TIMEOUT,
         firmware_override: str | None = None,
+        cooling_hardware: str = const.COOLING_HARDWARE_AUTO,
     ) -> None:
         """Initialize basic configuration - no communication yet."""
         self.connection = connection
@@ -61,6 +65,7 @@ class THZDevice:
         self.baudrate = baudrate
         self.read_timeout = read_timeout
         self._firmware_override = firmware_override
+        self._cooling_hardware = cooling_hardware
         self._initialized = False
         # Whether the last device call got through; a change is logged once
         # (warning when the connection is lost, info when it is back).
@@ -146,7 +151,7 @@ class THZDevice:
         # since that's what actually determines whether 539 cooling maps load.
         fw_int = int(effective_firmware) if effective_firmware.isdigit() else 0
         if fw_int >= 500:
-            self.has_cooling = await self._probe_cooling_support()
+            self.has_cooling = await self._resolve_cooling_support()
             if not self.has_cooling:
                 _LOGGER.debug(
                     "Cooling not supported on this device; 539 cooling maps excluded"
@@ -545,32 +550,44 @@ class THZDevice:
             _LOGGER.warning("Could not read firmware version: %s", e)
             return ""
 
+    async def _resolve_cooling_support(self) -> bool:
+        """Return the configured cooling hardware, or probe for it on "auto"."""
+        if self._cooling_hardware == const.COOLING_HARDWARE_PRESENT:
+            return True
+        if self._cooling_hardware == const.COOLING_HARDWARE_ABSENT:
+            return False
+        return await self._probe_cooling_support()
+
     async def _probe_cooling_support(self) -> bool:
         """Probe whether the device supports cooling hardware.
 
-        Reads the cooling HC total energy register (command 0A0648).
-        Devices without cooling hardware (e.g. LWZ404) return an all-zero
-        payload for this register, which is the detection pattern described
-        in the issue report.
+        Devices without cooling hardware (e.g. LWZ404, see issue #95) answer
+        both the HC1 cooling switch (0B0287) and the cooling HC total energy
+        counter (0A0648) with an all-zero payload. Either register alone is
+        not enough: the switch is zero while cooling is switched off, and the
+        counter is zero on a device that has never cooled. Cooling counts as
+        supported if either register is non-zero.
 
         Returns:
-            True if cooling is supported, False if the payload is all zeros.
+            False only if both registers answer with a zero payload.
         """
-        try:
-            result = await self.read_block(bytes.fromhex("0A0648"), "get")
-            # Response layout: [checksum, addr0, addr1, addr2, val0, val1, ...]
-            # Bytes 4-5 hold the register value; all zeros = no cooling hardware.
-            if len(result) >= 6 and result[4:6] == b"\x00\x00":
-                _LOGGER.debug(
-                    "Cooling probe: register 0A0648 returned zero payload - no cooling"
+        for command in _COOLING_PROBE_COMMANDS:
+            try:
+                result = await self.read_block(bytes.fromhex(command), "get")
+            except DEVICE_ERRORS as e:
+                _LOGGER.warning(
+                    "Cooling probe failed, assuming cooling is supported: %s", e
                 )
-                return False
-            return True
-        except DEVICE_ERRORS as e:
-            _LOGGER.warning(
-                "Cooling probe failed, assuming cooling is supported: %s", e
-            )
-            return True
+                return True
+            # Response layout: [checksum, addr0, addr1, addr2, val0, val1, ...]
+            if len(result) < 6 or result[4:6] != b"\x00\x00":
+                _LOGGER.debug("Cooling probe: register %s is non-zero", command)
+                return True
+        _LOGGER.debug(
+            "Cooling probe: registers %s returned zero payload - no cooling",
+            ", ".join(_COOLING_PROBE_COMMANDS),
+        )
+        return False
 
     async def read_value(
         self, addr_bytes: bytes, get_or_set: str, offset: int, length: int

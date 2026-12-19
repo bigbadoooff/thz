@@ -25,6 +25,7 @@ import voluptuous as vol
 
 from .const import (
     CONF_CONNECTION_TYPE,
+    CONF_COOLING_HARDWARE,
     CONF_DEVICE_IDENTIFIER,
     CONF_ENABLE_HC2,
     CONF_ENTITY_ID_STYLE,
@@ -33,6 +34,9 @@ from .const import (
     CONF_SPLIT_DEVICES,
     CONNECTION_IP,
     CONNECTION_USB,
+    COOLING_HARDWARE_AUTO,
+    COOLING_HARDWARE_LABELS,
+    COOLING_HARDWARE_PRESENT,
     DEFAULT_BAUDRATE,
     DEFAULT_PORT,
     DEFAULT_SPLIT_DEVICES_NEW_ENTRY,
@@ -139,8 +143,9 @@ def _available_read_blocks(entry: config_entries.ConfigEntry) -> list[str]:
 
     A loaded entry knows its register maps; otherwise (setup failed or is
     retrying) the maps of the firmware stored at setup, or of the forced
-    profile, are used, without the cooling blocks: whether the heat pump
-    has cooling is only known once it answered. No device access either way.
+    profile, are used. The cooling blocks are included only if cooling
+    hardware is set to present: on "auto", whether the heat pump has
+    cooling is only known once it answered. No device access either way.
     """
     runtime_data = loaded_runtime_data(entry)
     if runtime_data is not None:
@@ -155,8 +160,9 @@ def _available_read_blocks(entry: config_entries.ConfigEntry) -> list[str]:
     )
     if not firmware:
         return []
+    has_cooling = entry.data.get(CONF_COOLING_HARDWARE) == COOLING_HARDWARE_PRESENT
     return list(
-        RegisterMapManager(str(firmware), has_cooling=False).get_all_registers()
+        RegisterMapManager(str(firmware), has_cooling=has_cooling).get_all_registers()
     )
 
 
@@ -450,6 +456,15 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 default=defaults.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO),
             )
         ] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
+
+        # Cooling hardware: "auto" probes on 5.x+ firmware; "present" or
+        # "absent" overrides a probe that misjudges the device.
+        schema_dict[
+            vol.Optional(
+                CONF_COOLING_HARDWARE,
+                default=defaults.get(CONF_COOLING_HARDWARE, COOLING_HARDWARE_AUTO),
+            )
+        ] = _translated_select(COOLING_HARDWARE_LABELS, CONF_COOLING_HARDWARE)
 
         # Entity ID naming style: purely cosmetic, does not affect device
         # communication. "fhem" only changes HA's suggested_object_id for a

@@ -4,15 +4,42 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
-## [Unreleased]
+## [0.7.3] – 2026-12-19
 
 ### Added
 
-- **`thz.set_schedule_slot` and `thz.clear_schedule_slot`**: write or clear
-  both times of a program slot in one device write. `time.set_value` and
-  `thz.clear_value` change only one half of the slot, so creating an unset
-  slot passed through a half-set slot, which an LWZ 403 SOL (firmware 4.39)
-  refused. See [docs/services.md](docs/services.md#thzset_schedule_slot-and-thzclear_schedule_slot).
+- **`thz.set_schedule_slot` and `thz.clear_schedule_slot`** (#289): write or
+  clear both times of a program slot in one device write. `time.set_value`
+  and `thz.clear_value` change only one half of the slot, so creating an
+  unset slot passed through a half-set slot, which an LWZ 403 SOL (firmware
+  4.39) refused. See [docs/services.md](docs/services.md#thzset_schedule_slot-and-thzclear_schedule_slot).
+
+- **Option to turn off the raw-register notifications** (#290): *Show raw
+  register results as notifications* in the integration's options. On by
+  default; turned off, `read_raw_register` and `scan_raw_registers` still
+  return their results and log errors but post no persistent notification,
+  so dashboard cards and automations that read registers regularly leave
+  none behind. See [docs/read-raw-register-service.md](docs/read-raw-register-service.md).
+
+- **New Reconfigure option "Cooling hardware"**: *Auto-detect* (default)
+  runs the cooling probe; *Present* or *Absent* skips it and forces the
+  answer, for devices the probe misjudges. It is only read, never written
+  to the heat pump.
+
+### Changes
+
+- **Passive cooling is back on devices without active cooling** (#291).
+  `p75passiveCooling` is a ventilation function and no longer depends on
+  the cooling probe. The probe itself now also reads the HC1 cooling
+  switch (`0B0287`): a 5.x device counts as cooling-capable if the switch
+  is on or the cooling energy counter (`0A0648`) is non-zero, so a device
+  that can cool but never has keeps its cooling entities. Like the other
+  advanced parameters, the select is disabled by default.
+
+- **Firmware 7.02 no longer reads the date/time block `pxxFC`** (#271),
+  which it answers in a layout that decoded as garbage.
+
+---
 
 ## [0.7.2] – 2026-12-03
 

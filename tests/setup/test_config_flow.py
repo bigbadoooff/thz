@@ -700,6 +700,25 @@ class TestReconfigureSchema:
         assert any(CONF_PORT in args for args in required_args)
 
     @pytest.mark.asyncio
+    async def test_cooling_hardware_field_keeps_the_stored_choice(self, flow):
+        with (
+            _no_serial_ports(),
+            patch.object(config_flow_module.vol, "Optional") as mock_optional,
+        ):
+            await flow.reconfigure_schema(
+                {
+                    "connection_type": CONNECTION_USB,
+                    CONF_DEVICE: "/dev/ttyUSB0",
+                    "cooling_hardware": "present",
+                }
+            )
+
+        calls = [c for c in mock_optional.call_args_list if c.args]
+        cooling = [c for c in calls if c.args[0] == "cooling_hardware"]
+        assert len(cooling) == 1
+        assert cooling[0].kwargs["default"] == "present"
+
+    @pytest.mark.asyncio
     async def test_defaults_none_falls_back_to_empty_dict(self, flow):
         with (
             _no_serial_ports(),
@@ -771,6 +790,15 @@ class TestAvailableReadBlocks:
         blocks = config_flow_module._available_read_blocks(entry)
         assert "pxxFB" in blocks
         assert "pxx0A0648" not in blocks
+
+    def test_unloaded_entry_with_cooling_present_offers_the_cooling_blocks(self):
+        entry = MagicMock(spec=["data"])
+        entry.data = {
+            "firmware": "539",
+            "cooling_hardware": "present",
+            "refresh_intervals": {},
+        }
+        assert "pxx0A0648" in config_flow_module._available_read_blocks(entry)
 
     def test_unloaded_entry_without_intervals_offers_nothing_extra(self):
         entry = MagicMock(spec=["data"])

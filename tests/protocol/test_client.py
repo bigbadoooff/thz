@@ -475,6 +475,22 @@ class TestAsyncInitialize:
         assert device.has_cooling is has_cooling
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("setting", "has_cooling"), [("present", True), ("absent", False)]
+    )
+    async def test_forced_cooling_hardware_skips_the_probe(self, setting, has_cooling):
+        device, _ = _device(cooling_hardware=setting)
+        with (
+            patch.object(device, "read_firmware_version", return_value="539"),
+            patch.object(device, "_probe_cooling_support") as probe,
+        ):
+            await device.async_initialize()
+        probe.assert_not_awaited()
+        assert device.has_cooling is has_cooling
+        cooling_blocks = device.register_map_manager.get_all_registers()
+        assert ("pxx0A0648" in cooling_blocks) is has_cooling
+
+    @pytest.mark.asyncio
     async def test_override_selects_the_maps_but_keeps_the_reported_version(self):
         device, _ = _device(firmware_override="539")
         with (

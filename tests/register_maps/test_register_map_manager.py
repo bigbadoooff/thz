@@ -310,7 +310,7 @@ class TestBaseRegisterMapManager:
         assert "write_map_539" in manager.write_map_names
         assert "p99PumpRateHC" in manager.get_all_registers()
         assert "p99PumpRateDHW" in manager.get_all_registers()
-        assert "p75passiveCooling" not in manager.get_all_registers()
+        assert "p75passiveCooling" in manager.get_all_registers()
         assert "p99CoolingHC1Switch" not in manager.get_all_registers()
         assert "p99CoolingHC2Switch" not in manager.get_all_registers()
 
@@ -490,3 +490,24 @@ def test_party_time_is_read_only(fw):
     assert "party-time" not in params
     assert all(p.command != "0A05D1" for p in params.values())
     assert "pxx0A05D1" in RegisterMapManager(fw).get_all_registers()
+
+
+class TestFirmware702:
+    """7.02 answers block FC with a layout the date/time fields cannot decode."""
+
+    def test_702_drops_date_time_block(self):
+        manager = RegisterMapManager("702")
+        assert "pxxFC" not in manager.get_all_registers()
+        assert manager.block_fields("pxxFC") == []
+
+    def test_702_otherwise_matches_the_fallback(self):
+        fallback = RegisterMapManager("unknown").get_all_registers()
+        registers = RegisterMapManager("702").get_all_registers()
+        assert "pxxFC" in fallback
+        assert registers == {k: v for k, v in fallback.items() if k != "pxxFC"}
+
+    def test_702_write_map_matches_the_fallback(self):
+        assert (
+            RegisterMapManagerWrite("702").get_all_registers()
+            == RegisterMapManagerWrite("unknown").get_all_registers()
+        )
