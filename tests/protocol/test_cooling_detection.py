@@ -15,33 +15,63 @@ from custom_components.thz.thz_device import THZDevice
 class TestProbeCoolingSupport:
     """Tests for THZDevice._probe_cooling_support()."""
 
-    @pytest.mark.asyncio
-    async def test_no_cooling_all_zero_payload(self):
-        """Device without cooling returns zero payload for 0A0648."""
-        device = THZDevice(connection="usb", port="/dev/null")
-        # Simulate decode_response output: checksum + addr + 0x00 0x00
-        mock_response = bytes.fromhex("590a06480000")
+    @staticmethod
+    def _answers(switch: str, energy: str):
+        """Return a read_block stand-in answering 0B0287 and 0A0648."""
+        replies = {
+            bytes.fromhex("0B0287"): bytes.fromhex(switch),
+            bytes.fromhex("0A0648"): bytes.fromhex(energy),
+        }
 
-        with patch.object(device, "read_block", return_value=mock_response):
+        async def read_block(addr, get_or_set):
+            return replies[addr]
+
+        return read_block
+
+    @pytest.mark.asyncio
+    async def test_no_cooling_both_registers_zero(self):
+        """LWZ404 answers (issue #95): switch and energy counter both zero."""
+        device = THZDevice(connection="usb", port="/dev/null")
+        answers = self._answers("950b02870000", "590a06480000")
+
+        with patch.object(device, "read_block", side_effect=answers):
             assert await device._probe_cooling_support() is False
 
     @pytest.mark.asyncio
-    async def test_cooling_present_nonzero_payload(self):
-        """Device with cooling returns non-zero payload for 0A0648."""
+    async def test_cooling_switch_on_never_cooled(self):
+        """Switch on but energy counter still zero: cooling supported."""
         device = THZDevice(connection="usb", port="/dev/null")
-        # Simulate a non-zero energy value at bytes 4-5
-        mock_response = bytes.fromhex("590a064801f4")  # value 0x01f4 = 500
+        answers = self._answers("950b02870001", "590a06480000")
 
-        with patch.object(device, "read_block", return_value=mock_response):
+        with patch.object(device, "read_block", side_effect=answers) as read:
+            assert await device._probe_cooling_support() is True
+        read.assert_called_once_with(bytes.fromhex("0B0287"), "get")
+
+    @pytest.mark.asyncio
+    async def test_cooling_switch_off_has_cooled(self):
+        """Switch off but energy counter non-zero: cooling supported."""
+        device = THZDevice(connection="usb", port="/dev/null")
+        answers = self._answers("950b02870000", "590a064801f4")
+
+        with patch.object(device, "read_block", side_effect=answers):
             assert await device._probe_cooling_support() is True
 
     @pytest.mark.asyncio
     async def test_second_byte_nonzero_is_cooling(self):
         """Non-zero in byte 5 alone also signals cooling present."""
         device = THZDevice(connection="usb", port="/dev/null")
-        mock_response = bytes.fromhex("590a06480001")  # only byte 5 non-zero
+        answers = self._answers("950b02870000", "590a06480001")
 
-        with patch.object(device, "read_block", return_value=mock_response):
+        with patch.object(device, "read_block", side_effect=answers):
+            assert await device._probe_cooling_support() is True
+
+    @pytest.mark.asyncio
+    async def test_energy_probe_error_after_zero_switch(self):
+        """A failure on the second register still defaults to cooling."""
+        device = THZDevice(connection="usb", port="/dev/null")
+        side_effect = [bytes.fromhex("950b02870000"), THZProtocolError("timeout")]
+
+        with patch.object(device, "read_block", side_effect=side_effect):
             assert await device._probe_cooling_support() is True
 
     @pytest.mark.asyncio
@@ -77,7 +107,7 @@ class TestProbeCoolingSupport:
         """Response shorter than 6 bytes is treated as cooling present (safe)."""
         device = THZDevice(connection="usb", port="/dev/null")
         # Only 4 bytes — can't check bytes 4-5
-        mock_response = bytes.fromhex("590a0648")
+        mock_response = bytes.fromhex("950b0287")
 
         with patch.object(device, "read_block", return_value=mock_response):
             assert await device._probe_cooling_support() is True

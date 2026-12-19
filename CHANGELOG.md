@@ -8,6 +8,16 @@ All notable changes to the THZ integration are documented here.
 
 ### Changes
 
+- **Passive cooling is back on devices without active cooling** (#291).
+  `p75passiveCooling` is a ventilation function and no longer depends on
+  the cooling probe. The probe itself now also reads the HC1 cooling
+  switch (`0B0287`): a 5.x device counts as cooling-capable if the switch
+  is on or the cooling energy counter (`0A0648`) is non-zero, so a device
+  that can cool but never has keeps its cooling entities.
+
+- **Firmware 7.02 no longer reads the date/time block `pxxFC`** (#271),
+  which it answers in a layout that decoded as garbage.
+
 - **Fault status now also follows the heat pump's own service symbol**
   (register `0A0176`, bit "service"), not just the D1 log. Found from a
   real fault: resetting the control unit cleared the symbol but
