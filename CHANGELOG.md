@@ -15,6 +15,11 @@ All notable changes to the THZ integration are documented here.
   is on or the cooling energy counter (`0A0648`) is non-zero, so a device
   that can cool but never has keeps its cooling entities.
 
+- **New Reconfigure option "Cooling hardware"**: *Auto-detect* (default)
+  runs the probe above; *Present* or *Absent* skips it and forces the
+  answer, for devices the probe misjudges. It is only read, never written
+  to the heat pump.
+
 - **Firmware 7.02 no longer reads the date/time block `pxxFC`** (#271),
   which it answers in a layout that decoded as garbage.
 

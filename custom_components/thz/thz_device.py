@@ -55,6 +55,7 @@ class THZDevice:
         baudrate: int = const.DEFAULT_BAUDRATE,
         read_timeout: float = const.TIMEOUT,
         firmware_override: str | None = None,
+        cooling_hardware: str = const.COOLING_HARDWARE_AUTO,
     ) -> None:
         """Initialize basic configuration - no communication yet."""
         self.connection = connection
@@ -64,6 +65,7 @@ class THZDevice:
         self.baudrate = baudrate
         self.read_timeout = read_timeout
         self._firmware_override = firmware_override
+        self._cooling_hardware = cooling_hardware
         self._initialized = False
         # Whether the last device call got through; a change is logged once
         # (warning when the connection is lost, info when it is back).
@@ -149,7 +151,7 @@ class THZDevice:
         # since that's what actually determines whether 539 cooling maps load.
         fw_int = int(effective_firmware) if effective_firmware.isdigit() else 0
         if fw_int >= 500:
-            self.has_cooling = await self._probe_cooling_support()
+            self.has_cooling = await self._resolve_cooling_support()
             if not self.has_cooling:
                 _LOGGER.debug(
                     "Cooling not supported on this device; 539 cooling maps excluded"
@@ -547,6 +549,14 @@ class THZDevice:
         except DEVICE_ERRORS as e:
             _LOGGER.warning("Could not read firmware version: %s", e)
             return ""
+
+    async def _resolve_cooling_support(self) -> bool:
+        """Return the configured cooling hardware, or probe for it on "auto"."""
+        if self._cooling_hardware == const.COOLING_HARDWARE_PRESENT:
+            return True
+        if self._cooling_hardware == const.COOLING_HARDWARE_ABSENT:
+            return False
+        return await self._probe_cooling_support()
 
     async def _probe_cooling_support(self) -> bool:
         """Probe whether the device supports cooling hardware.

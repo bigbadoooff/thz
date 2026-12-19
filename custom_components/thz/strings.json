@@ -155,10 +155,12 @@
           "entity_id_style": "Entity ID Style",
           "entity_visibility": "Entity Visibility",
           "firmware_override": "Firmware Override",
+          "cooling_hardware": "Cooling hardware",
           "auto_sync_clock": "Auto-Sync Clock"
         },
         "data_description": {
-          "split_devices": "Group the entities into sub-devices (heating circuits, hot water, ventilation, compressor, solar, cooling). Changes the displayed entity names; entity IDs stay the same."
+          "split_devices": "Group the entities into sub-devices (heating circuits, hot water, ventilation, compressor, solar, cooling). Changes the displayed entity names; entity IDs stay the same.",
+          "cooling_hardware": "Whether the heat pump has active cooling (firmware 5.x and later). Auto-detect reads the cooling switch and the cooling energy counter; choose Present or Absent if it guesses wrong."
         }
       },
       "setup_ip": {
@@ -3025,6 +3027,13 @@
         "439technician": "4.39 Technician",
         "539": "5.39",
         "539technician": "5.39 Technician"
+      }
+    },
+    "cooling_hardware": {
+      "options": {
+        "auto": "Auto-detect",
+        "present": "Present",
+        "absent": "Absent"
       }
     },
     "connection_type": {

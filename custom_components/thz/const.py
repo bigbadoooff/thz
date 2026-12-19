@@ -55,6 +55,19 @@ FIRMWARE_PROFILE_LABELS: dict[str, str] = {
     "539technician": "5.39 Technician",
 }
 
+# Cooling hardware (reconfigure "cooling_hardware" field). "auto" lets
+# THZDevice probe for active cooling on 5.x+ firmware; "present" and
+# "absent" skip the probe and force the answer, for devices it misjudges.
+CONF_COOLING_HARDWARE = "cooling_hardware"
+COOLING_HARDWARE_AUTO = "auto"
+COOLING_HARDWARE_PRESENT = "present"
+COOLING_HARDWARE_ABSENT = "absent"
+COOLING_HARDWARE_LABELS: dict[str, str] = {
+    COOLING_HARDWARE_AUTO: "Auto-detect",
+    COOLING_HARDWARE_PRESENT: "Present",
+    COOLING_HARDWARE_ABSENT: "Absent",
+}
+
 # Entity ID naming style (config-flow "entity_id_style" field).
 # "default" keeps this integration's own descriptive entity_id slugs
 # (unchanged behaviour). "fhem" instead derives the entity_id from the RAW

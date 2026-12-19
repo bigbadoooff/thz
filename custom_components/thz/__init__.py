@@ -25,12 +25,14 @@ from homeassistant.util import dt as dt_util
 from .advisor_coordinator import async_setup_advisor
 from .clock_sync import async_setup_clock_check, clock_drift_issue_id
 from .const import (
+    CONF_COOLING_HARDWARE,
     CONF_DEVICE_IDENTIFIER,
     CONF_ENABLE_HC2,
     CONF_ENTITY_ID_STYLE,
     CONF_ENTITY_VISIBILITY,
     CONF_FIRMWARE_OVERRIDE,
     CONF_SPLIT_DEVICES,
+    COOLING_HARDWARE_AUTO,
     DATA_ENTITY_HC2_APPLIED,
     DATA_ENTITY_VISIBILITY_APPLIED,
     DEFAULT_UPDATE_INTERVAL,
@@ -282,6 +284,7 @@ def _daily_energy_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[Any]:
 def _create_device(data: Mapping[str, Any]) -> THZDevice:
     """Create the THZDevice for the entry's connection (not yet connected)."""
     firmware_override = data.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO)
+    cooling_hardware = data.get(CONF_COOLING_HARDWARE, COOLING_HARDWARE_AUTO)
     conn_type = data["connection_type"]
     if conn_type == "ip":
         return THZDevice(
@@ -289,12 +292,14 @@ def _create_device(data: Mapping[str, Any]) -> THZDevice:
             host=data["host"],
             tcp_port=data["port"],
             firmware_override=firmware_override,
+            cooling_hardware=cooling_hardware,
         )
     if conn_type == "usb":
         return THZDevice(
             connection="usb",
             port=data["device"],
             firmware_override=firmware_override,
+            cooling_hardware=cooling_hardware,
         )
     raise ValueError("Invalid connection type")
 
