@@ -4,6 +4,16 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **`thz.set_schedule_slot` and `thz.clear_schedule_slot`**: write or clear
+  both times of a program slot in one device write. `time.set_value` and
+  `thz.clear_value` change only one half of the slot, so creating an unset
+  slot passed through a half-set slot, which an LWZ 403 SOL (firmware 4.39)
+  refused. See [docs/services.md](docs/services.md#thzset_schedule_slot-and-thzclear_schedule_slot).
+
 ## [0.7.2] – 2026-12-03
 
 This release also contains everything from
