@@ -9,5 +9,5 @@
   "issue_tracker": "https://github.com/bigbadoooff/thz/issues",
   "loggers": ["serial", "serial_asyncio_fast"],
   "requirements": ["numpy>=1.26.0", "pyserial-asyncio-fast>=0.16"],
-  "version": "0.7.2-beta.1"
+  "version": "0.7.2"
 }

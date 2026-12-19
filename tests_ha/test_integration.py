@@ -98,9 +98,6 @@ async def test_parameters_are_polled_once_per_register(hass, fake_device):
         async_fire_time_changed(hass, now)
         await hass.async_block_till_done()
 
-    # Applying the visibility tier disables entities, which reloads the
-    # entry after a delay; poll the reloaded entry's device.
-    await advance(60)
     device = fake_device.instances[-1]
 
     def parameter_reads():
@@ -116,6 +113,9 @@ async def test_parameters_are_polled_once_per_register(hass, fake_device):
     reads = parameter_reads()[before:]
     # Every register once, even where several entities show it.
     assert len(set(reads)) == len(reads) == first_round > 0
+    # Applying the visibility tier at setup agrees with the entities' own
+    # defaults, so it changes no registry entry and causes no reload.
+    assert fake_device.instances == [device]
 
     # The next round reads the register again and picks up the change.
     (register_read,) = [t for t in reads if bytes.fromhex(command) in t]

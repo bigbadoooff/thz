@@ -201,6 +201,7 @@ class TestExchangeOnce:
             (b"\x01\x02\x03\x10\x03", "CRC error in request"),
             (b"\x01\x03\x04\x10\x03", "command not known"),
             (b"\x01\x04\x05\x10\x03", "unknown register"),
+            (bytes.fromhex("0105e60a05d11003"), "cannot be written"),
             (b"\x01\x99\x01\x10\x03", "unknown answer"),
             (b"\x01\x00\x00\x0a\x10\x03", "CRC error in answer"),
         ],

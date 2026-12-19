@@ -14,7 +14,7 @@
 [![Open your Home Assistant instance and open this repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=bigbadoooff&repository=thz&category=integration)
 [![Open your Home Assistant instance and start setting up this integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=thz)
 
-> **Version 0.7.1** — See [CHANGELOG.md](CHANGELOG.md) for the full list of new
+> **Version 0.7.2** — See [CHANGELOG.md](CHANGELOG.md) for the full list of new
 > features and breaking changes in this release.
 
 > **New: controller advisor** (firmware 5.39 / 7.x). The integration can now
@@ -45,6 +45,7 @@ with the help of AI.
 | Heating control | How the controller decides start and stop: formulas, settings, background | [Heating control](docs/heating-control.md) |
 | **Controller advisor** (new) | Simulates controller settings from the history and suggests savings — advice only (5.39/7.x) | [Below](#controller-advisor), [Advisor](docs/advisor.md) |
 | Configuration | Entity visibility tiers, sub-devices, per-block poll intervals, clock sync | [Configuration](docs/configuration.md) |
+| Dashboard | The Heat Pump Hydraulic Card has a preset for this integration | [Below](#dashboard-heat-pump-hydraulic-card) |
 | Diagnostics and repairs | Diagnostics download; a drifted clock raises a fixable repair issue | [Troubleshooting](docs/troubleshooting.md) |
 
 ## Controller advisor
@@ -78,6 +79,31 @@ the heating control would save electricity on **your** heat pump.
 How the heat pump's controller works, with the formulas and background:
 [docs/heating-control.md](docs/heating-control.md). Entities, options,
 validation and limits of the advisor: [docs/advisor.md](docs/advisor.md).
+
+## Dashboard: Heat Pump Hydraulic Card
+
+The [Heat Pump Hydraulic Card](https://github.com/Sturmi77/heatpump-hydraulic-card)
+by Sturmi77 (HACS, MIT) draws the heat pump, the hot water tank and the
+heating circuit as an animated schematic. Its `thz` preset was built for
+this integration: it finds the entities by their translation keys, so
+entity ids, the entity-id style option and the Home Assistant language do
+not matter.
+
+```yaml
+type: custom:heatpump-flow-card
+preset: thz
+```
+
+![Heat Pump Hydraulic Card with the thz preset](docs/images/thz-hydraulic-card.png)
+
+*The card with the `thz` preset on an LWZ 5 CS (firmware 7.59); the values
+are illustrative.*
+
+Which fields appear depends on the firmware (power and COP from 4.19 on,
+flow rate from 5.09 on). Entities that are disabled by default, such as
+heating circuit 2, are not found until you enable them. The preset's
+[documentation](https://github.com/Sturmi77/heatpump-hydraulic-card/blob/main/docs/presets/thz.md)
+lists what it maps. Questions about the card belong in its own repository.
 
 ## Installation
 
@@ -139,6 +165,11 @@ are loaded: [Firmware](docs/firmware.md).
 - **Firmware-dependent features.** Fault memory needs 4.x/5.x, energy and
   COP 4.39 or newer, active cooling 5.x with cooling hardware; 2.x can show
   the ventilation but not start it. See [Firmware](docs/firmware.md).
+- **Party program** can only be set on the heat pump's display. The
+  controller refuses writes to the party register over the serial
+  interface; the *Party Time* sensor shows the period that is set.
+  [Automations](docs/automations.md#party-day-mode-and-party-ventilation-for-a-few-hours)
+  has a script that does the same with day mode and the party fan stage.
 - **Hot water mode** follows the heat pump's time program and operating
   mode; the water heater sets the temperature, not the mode.
 - **Controller advisor:** modelled on the LWZ 5 CS Premium in mild weather;
