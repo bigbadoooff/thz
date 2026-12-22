@@ -4,6 +4,20 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
+## [0.7.4] – 2026-12-22
+
+### Bug Fixes
+
+- **Electric power in W on firmware 5.39** (#293): an LWZ 404 on 5.39 sends
+  `actualPower_Qc` in W but `actualPower_Pel` in kW, so the electric power
+  showed e.g. 1.84 W instead of 1840 W and the current COP was wrong. Both
+  power readings now detect the unit from the value: a running compressor
+  draws at least 450 W and no device delivers 50 kW of heat, so a value
+  above 0 and below 50 is taken as kW and converted to W. Firmware 4.39
+  keeps its fixed kW conversion.
+
+---
+
 ## [0.7.3] – 2026-12-19
 
 ### Added
