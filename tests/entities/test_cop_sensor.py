@@ -27,9 +27,18 @@ from custom_components.thz.register_maps.register_map_manager import (
 )
 from tests.helpers import FakeRegisterManager, make_runtime_data
 
-# (byte_offset, byte_length, factor) of actualPower_Qc / _Pel on 5.39.
-_QC = (47, 4, 1.0)
-_PEL = (51, 4, 1.0)
+# (byte_offset, byte_length, factor, decode_type) of actualPower_Qc / _Pel
+# on 5.39.
+_QC = (47, 4, 1.0, "esp_mant_w")
+_PEL = (51, 4, 1.0, "esp_mant_w")
+
+# pxxFB response of an LWZ 404 on 5.39 (issue #293): Qc is sent in W
+# (8122.92), Pel in kW (1.844).
+_ISSUE_293_FRAME = bytes.fromhex(
+    "f5fbfda800380179012202e201c0fda8fda8005d01336008110000000002bc000000"
+    "000014004100000000017105c245fdd75b3fec083206250080016500000120016a00"
+    "06ffe80142000000000e86"
+)
 
 
 def _encode_hex2int(value: int, length: int = 4) -> bytes:
@@ -101,7 +110,12 @@ class TestPowerFieldLayout:
 
     def test_439_carries_kw_factor(self):
         manager = RegisterMapManager("439")
-        assert _power_field_layout(manager, "actualPower_Qc") == (47, 4, 0.001)
+        assert _power_field_layout(manager, "actualPower_Qc") == (
+            47,
+            4,
+            0.001,
+            "esp_mant",
+        )
 
     def test_206_placeholder_is_not_a_power_field(self):
         manager = RegisterMapManager("206")
@@ -244,8 +258,16 @@ class TestTHZCurrentCOPSensor:
     def test_factor_is_applied_to_both_values(self):
         coord = MagicMock()
         coord.data = _make_power_payload(qc=0.004, pel=0.001)
-        sensor = THZCurrentCOPSensor(coord, "dev1", (47, 4, 0.001), (51, 4, 0.001))
+        sensor = THZCurrentCOPSensor(
+            coord, "dev1", (47, 4, 0.001, "esp_mant"), (51, 4, 0.001, "esp_mant")
+        )
         assert sensor.native_value == 4.0
+
+    def test_pel_in_kw_and_qc_in_w_give_the_real_cop(self):
+        coord = MagicMock()
+        coord.data = _ISSUE_293_FRAME
+        sensor = THZCurrentCOPSensor(coord, "dev1", _QC, _PEL)
+        assert sensor.native_value == 4.41
 
     def test_native_value_none_when_no_data(self):
         coord = MagicMock()
@@ -279,7 +301,7 @@ class TestTHZCurrentCOPSensor:
 
     def test_native_value_out_of_range_returns_none(self):
         coord = MagicMock()
-        coord.data = _make_power_payload(qc=100.0, pel=1.0)
+        coord.data = _make_power_payload(qc=50000.0, pel=1000.0)
         sensor = THZCurrentCOPSensor(coord, "dev1", _QC, _PEL)
         assert sensor.native_value is None
 
