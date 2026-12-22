@@ -262,6 +262,7 @@ def decode_value(
             - "bitX": Extracts bit number X (e.g., "bit3").
             - "nbitX": Negation of bit X (e.g., "nbit2").
             - "esp_mant": Big-endian IEEE-754 float divided by factor.
+            - "esp_mant_w": "esp_mant" power in W; values below 50 are kW.
             - "hexdate": 2-byte unsigned int formatted as "DD.MM".
             - "clockdate": 3-byte date → "YYYY-MM-DD".
             - "somwinmode": Map lookup for summer/winter mode.
