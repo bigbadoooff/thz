@@ -38,6 +38,25 @@ def _dec_esp_mant(raw: bytes, factor: float) -> float:
     return round(mant / factor if factor else mant, 3)
 
 
+# A running compressor draws at least 450 W at its lowest modulation, and no
+# THZ / LWZ delivers 50 kW of heat. A power reading above 0 and below this
+# limit is therefore kilowatts, and one at or above it is watts.
+KW_THRESHOLD_W = 50.0
+
+
+def _dec_esp_mant_w(raw: bytes, factor: float) -> float:
+    """Decode a power float into W, whether the firmware sends W or kW.
+
+    5.39 firmware sends actualPower_Qc in W but actualPower_Pel in kW within
+    the same pxxFB frame (issue #293). A value above 0 and below
+    KW_THRESHOLD_W is kilowatts and is scaled to W.
+    """
+    value = _dec_esp_mant(raw, factor)
+    if 0 < abs(value) < KW_THRESHOLD_W:
+        return round(value * 1000, 3)
+    return value
+
+
 def _dec_hexdate(raw: bytes, factor: float) -> str:
     val = int.from_bytes(raw, byteorder="big")
     return f"{val // 100:02d}.{val % 100:02d}"
@@ -183,6 +202,7 @@ _DECODE_DISPATCH: dict[str, Callable[[bytes, float], int | float | bool | str]] 
     "hex2int": _dec_hex2int,
     "hex": _dec_hex,
     "esp_mant": _dec_esp_mant,
+    "esp_mant_w": _dec_esp_mant_w,
     "hexdate": _dec_hexdate,
     "clockdate": _dec_clockdate,
     "somwinmode": _dec_somwinmode,
@@ -210,6 +230,8 @@ def decode_raw_value(
             - "bitX": Extracts bit number X (e.g., "bit3").
             - "nbitX": Negation of bit X (e.g., "nbit2").
             - "esp_mant": Big-endian IEEE-754 float divided by factor.
+            - "esp_mant_w": Like "esp_mant", for a power in W; a value above
+              0 and below KW_THRESHOLD_W is kW and is multiplied by 1000.
             - "hexdate": 2-byte unsigned int formatted as "DD.MM"
               (value/100 . value%100).
             - "clockdate": 3-byte date (year-offset, month, day) → "YYYY-MM-DD".

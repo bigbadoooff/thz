@@ -13,9 +13,10 @@ plain offset/decode/factor tweaks -- do not re-list unchanged entries.
        - p_HCw:          nibble offset 114 -> byte 57+
        - humidityAirOut: nibble offset 154 -> byte 77+
   2. actualPower_Qc / actualPower_Pel are reported in kW on 4.39 (measured
-     against a real meter, issue #165) but in W on 5.39. esp_mant divides by
-     its factor like every other decoder, so 0.001 turns kW into the W that
-     the base map declares.
+     against a real meter, issue #165). esp_mant divides by its factor like
+     every other decoder, so 0.001 turns kW into the W that the base map
+     declares. These entries keep plain esp_mant: the base map's esp_mant_w
+     guesses W or kW from the value, which a known kW firmware does not need.
   3. dewPoint sits at the offset the base map uses for relHumidityHC2 on 5.39
      firmware; on 4.39 it is a dew point (FHEM 00_THZ.pm "sGlobal").
 """

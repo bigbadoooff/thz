@@ -31,7 +31,7 @@ from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .devices import assign_subdevices, thz_device_info
-from .runtime_data import THZConfigEntry
+from .runtime_data import BlockCoordinator, THZConfigEntry
 from .value_codec import decode_raw_value
 
 if TYPE_CHECKING:
@@ -174,18 +174,26 @@ def _has_energy_values(firmware_version: str) -> bool:
     return fw_int >= 439
 
 
-def _power_field_layout(
-    register_manager: Any, field_name: str
-) -> tuple[int, int, float] | None:
-    """Return (byte_offset, byte_length, factor) of a pxxFB power field.
+_POWER_DECODE_TYPES = ("esp_mant", "esp_mant_w")
 
-    Only "esp_mant" (float) entries qualify; firmwares that list the field
-    as a placeholder (e.g. "n.a." on 2.06) return None.
+PowerLayout = tuple[int, int, float, str]
+
+
+def _power_field_layout(register_manager: Any, field_name: str) -> PowerLayout | None:
+    """Return (byte_offset, byte_length, factor, decode_type) of a power field.
+
+    Only float entries ("esp_mant", "esp_mant_w") qualify; firmwares that
+    list the field as a placeholder (e.g. "n.a." on 2.06) return None.
     """
     read_field = register_manager.find_field(_POWER_BLOCK, field_name)
-    if read_field is None or read_field.decode_type != "esp_mant":
+    if read_field is None or read_field.decode_type not in _POWER_DECODE_TYPES:
         return None
-    return read_field.byte_offset, read_field.byte_length, read_field.scale
+    return (
+        read_field.byte_offset,
+        read_field.byte_length,
+        read_field.scale,
+        read_field.decode_type,
+    )
 
 
 def _has_energy_sensors(coordinators: dict[str, Any]) -> bool:
@@ -218,7 +226,7 @@ def _cop_inputs(cop_type: str, period: str) -> tuple[str, ...]:
     )
 
 
-class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
+class THZCurrentCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
     """Sensor for current/instantaneous COP based on power values.
 
     COP = actualPower_Qc / actualPower_Pel, both read from pxxFB at the
@@ -229,16 +237,18 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
         self,
         coordinator: Any,
         device_id: str,
-        qc_layout: tuple[int, int, float],
-        pel_layout: tuple[int, int, float],
+        qc_layout: PowerLayout,
+        pel_layout: PowerLayout,
     ) -> None:
         """Initialize the current COP sensor.
 
         Args:
             coordinator: The pxxFB coordinator.
             device_id: The unique device identifier.
-            qc_layout: (byte_offset, byte_length, factor) of actualPower_Qc.
-            pel_layout: (byte_offset, byte_length, factor) of actualPower_Pel.
+            qc_layout: (byte_offset, byte_length, factor, decode_type) of
+                actualPower_Qc.
+            pel_layout: (byte_offset, byte_length, factor, decode_type) of
+                actualPower_Pel.
         """
         super().__init__(coordinator)
         self._qc_layout = qc_layout
@@ -256,9 +266,9 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
         self._attr_has_entity_name = True
 
     @staticmethod
-    def _read_power(payload: bytes, layout: tuple[int, int, float]) -> float:
-        offset, length, factor = layout
-        value = decode_raw_value(payload[offset : offset + length], "esp_mant", factor)
+    def _read_power(payload: bytes, layout: PowerLayout) -> float:
+        offset, length, factor, decode_type = layout
+        value = decode_raw_value(payload[offset : offset + length], decode_type, factor)
         return float(value)
 
     @property
@@ -272,7 +282,7 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
         if payload is None:
             return None
 
-        min_length = max(o + n for o, n, _ in (self._qc_layout, self._pel_layout))
+        min_length = max(o + n for o, n, _, _ in (self._qc_layout, self._pel_layout))
         if len(payload) < min_length:
             _LOGGER.debug(
                 "Payload too short for power sensors: %d bytes, need %d",
@@ -302,6 +312,7 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
     _subdevice: str | None = None
     _subdevice_device_name: str | None = None
     _subdevice_area: str | None = None
+    _subdevice_via_device_id: str | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -311,10 +322,11 @@ class THZCurrentCOPSensor(CoordinatorEntity, SensorEntity):
             self._subdevice,
             self._subdevice_device_name,
             self._subdevice_area,
+            self._subdevice_via_device_id,
         )
 
 
-class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
+class THZBaseCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
     """Base class for COP sensors that compute from energy block data.
 
     Provides shared coordinator storage, common sensor attributes,
@@ -416,6 +428,7 @@ class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
     _subdevice: str | None = None
     _subdevice_device_name: str | None = None
     _subdevice_area: str | None = None
+    _subdevice_via_device_id: str | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -425,6 +438,7 @@ class THZBaseCOPSensor(CoordinatorEntity, SensorEntity):
             self._subdevice,
             self._subdevice_device_name,
             self._subdevice_area,
+            self._subdevice_via_device_id,
         )
 
 

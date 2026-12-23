@@ -22,14 +22,19 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .advisor_coordinator import async_setup_advisor
 from .clock_sync import async_setup_clock_check, clock_drift_issue_id
 from .const import (
+    CONF_COOLING_HARDWARE,
     CONF_DEVICE_IDENTIFIER,
     CONF_ENABLE_HC2,
     CONF_ENTITY_ID_STYLE,
     CONF_ENTITY_VISIBILITY,
     CONF_FIRMWARE_OVERRIDE,
     CONF_SPLIT_DEVICES,
+    COOLING_HARDWARE_AUTO,
+    DATA_ENTITY_HC2_APPLIED,
+    DATA_ENTITY_VISIBILITY_APPLIED,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WRITE_INTERVAL,
     DOMAIN,
@@ -210,9 +215,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         entity_id_style=entity_id_style,
         entity_visibility=entity_visibility,
         entity_id_prefix=entity_id_prefix,
+        device_entry_id=device_entry.id,
         area_name=area_name(hass, data),
     )
     config_entry.runtime_data = entry_data
+    entry_data.advisor = async_setup_advisor(hass, config_entry)
 
     # Periodic clock-drift check (independent of per-entity polling of the
     # individual pClock* registers — see clock_sync.py). Always runs so
@@ -244,6 +251,13 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     if split_devices:
         async_remove_empty_subdevices(hass, config_entry, unique_id)
 
+    # The advisor reads the history of entities registered by now; after
+    # setup, so it does not delay it.
+    if entry_data.advisor is not None:
+        config_entry.async_create_background_task(
+            hass, entry_data.advisor.async_refresh(), "thz advisor"
+        )
+
     # A block whose first read failed is tried again right away, not only
     # after its poll interval, so its entities recover quickly.
     for block in failed_blocks:
@@ -270,6 +284,7 @@ def _daily_energy_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[Any]:
 def _create_device(data: Mapping[str, Any]) -> THZDevice:
     """Create the THZDevice for the entry's connection (not yet connected)."""
     firmware_override = data.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO)
+    cooling_hardware = data.get(CONF_COOLING_HARDWARE, COOLING_HARDWARE_AUTO)
     conn_type = data["connection_type"]
     if conn_type == "ip":
         return THZDevice(
@@ -277,12 +292,14 @@ def _create_device(data: Mapping[str, Any]) -> THZDevice:
             host=data["host"],
             tcp_port=data["port"],
             firmware_override=firmware_override,
+            cooling_hardware=cooling_hardware,
         )
     if conn_type == "usb":
         return THZDevice(
             connection="usb",
             port=data["device"],
             firmware_override=firmware_override,
+            cooling_hardware=cooling_hardware,
         )
     raise ValueError("Invalid connection type")
 
@@ -420,10 +437,11 @@ def _entity_should_be_hidden(
 ) -> bool:
     """Determine whether an existing registry entity should be hidden.
 
-    Checks both the unique_id and the display/original name against the
-    visibility classifier, plus a legacy raw "program" substring check on
-    the unique_id (kept for backward compatibility with entities registered
-    before the name-based classifier existed).
+    Checks the unique_id, the parameter name at its end and the
+    display/original name against the visibility classifier, plus a legacy
+    raw "program" substring check on the unique_id (kept for backward
+    compatibility with entities registered before the name-based classifier
+    existed).
 
     Args:
         uid: The entity's unique_id, lower-cased.
@@ -437,8 +455,12 @@ def _entity_should_be_hidden(
         # name, so the classifier below would miss it; it is gated purely by
         # enable_hc2 like every other HC2 entity.
         return not enable_hc2
-    if should_hide_entity(uid, visibility, enable_hc2) or should_hide_entity(
-        name, visibility, enable_hc2
+    # The parameter name ends the unique_id (e.g. "..._set_0a0574_p43unschedvent3");
+    # rules that look at the start of a name (p13 and above) only see it there.
+    parameter = uid.rsplit("_", 1)[-1]
+    if any(
+        should_hide_entity(text, visibility, enable_hc2)
+        for text in (uid, name, parameter)
     ):
         return True
     # Schedules are hidden in both "default" and "extended" tiers; this
@@ -482,13 +504,13 @@ async def _async_apply_entity_visibility_tier(
     )
     enable_hc2 = config_entry.data.get(CONF_ENABLE_HC2, False)
 
-    last_applied = config_entry.data.get("_entity_visibility_applied")
+    last_applied = config_entry.data.get(DATA_ENTITY_VISIBILITY_APPLIED)
     if last_applied is None and config_entry.data.get("_hidden_entities_migrated"):
         # An entry carrying _hidden_entities_migrated has had the "default"
         # tier's hidden set applied.
         last_applied = ENTITY_VISIBILITY_DEFAULT
 
-    last_applied_hc2 = config_entry.data.get("_entity_hc2_applied")
+    last_applied_hc2 = config_entry.data.get(DATA_ENTITY_HC2_APPLIED)
     if last_applied_hc2 is None:
         # Without a stored HC2 state, HC2 entities follow the applied tier:
         # "extended" and "all" show them. Taking that as the applied state
@@ -565,8 +587,8 @@ async def _async_apply_entity_visibility_tier(
         config_entry,
         data={
             **config_entry.data,
-            "_entity_visibility_applied": visibility,
-            "_entity_hc2_applied": enable_hc2,
+            DATA_ENTITY_VISIBILITY_APPLIED: visibility,
+            DATA_ENTITY_HC2_APPLIED: enable_hc2,
         },
     )
 

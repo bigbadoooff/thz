@@ -46,6 +46,7 @@ from .parameter_io import (
     parameter_length,
 )
 from .register_maps.model import WriteParam
+from .runtime_data import BlockCoordinator
 from .value_codec import THZValueCodec
 from .write_errors import raise_write_errors
 
@@ -115,7 +116,7 @@ async def async_setup_entry(
     async_add_entities([entity])
 
 
-class THZWaterHeater(CoordinatorEntity, WaterHeaterEntity):
+class THZWaterHeater(CoordinatorEntity[BlockCoordinator], WaterHeaterEntity):
     """The heat pump's hot water."""
 
     _attr_has_entity_name = True
@@ -126,6 +127,7 @@ class THZWaterHeater(CoordinatorEntity, WaterHeaterEntity):
     _subdevice: str | None = None
     _subdevice_device_name: str | None = None
     _subdevice_area: str | None = None
+    _subdevice_via_device_id: str | None = None
 
     def __init__(
         self,
@@ -180,6 +182,7 @@ class THZWaterHeater(CoordinatorEntity, WaterHeaterEntity):
             self._subdevice,
             self._subdevice_device_name,
             self._subdevice_area,
+            self._subdevice_via_device_id,
         )
 
     def _temperature(self, layout: tuple[int, int]) -> float | None:

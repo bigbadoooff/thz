@@ -36,6 +36,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
+from .advisor_sensor import async_setup_advisor_sensors
 from .const import (
     DOMAIN,
     ENTITY_ID_STYLE_DEFAULT,
@@ -49,7 +50,7 @@ from .entity_id_style import resolve_suggested_object_id
 from .fault_sensor import async_setup_fault_sensors
 from .log_once import OncePerEpisode
 from .register_maps.register_map_manager import RegisterMapManager
-from .runtime_data import THZConfigEntry
+from .runtime_data import BlockCoordinator, THZConfigEntry
 from .value_codec import decode_raw_value
 from .value_maps import (
     STATE_TRANSLATED_DECODE_TYPES,
@@ -180,6 +181,7 @@ async def async_setup_entry(
                 "state_class": meta.get("state_class"),
                 "icon": meta.get("icon"),
                 "translation_key": read_field.translation_key,
+                "enabled_default": meta.get("enabled_default", True),
             }
             if read_field.nibble is not None:
                 # Single-nibble value (e.g. Weekday) sharing its byte with the
@@ -207,6 +209,7 @@ async def async_setup_entry(
     # Set up COP sensors separately
     await async_setup_cop_sensors(hass, config_entry, async_add_entities)
     await async_setup_fault_sensors(hass, config_entry, async_add_entities)
+    await async_setup_advisor_sensors(hass, config_entry, async_add_entities)
 
 
 def sensor_unique_id(device_id: str, block: bytes, byte_offset: int, name: str) -> str:
@@ -259,6 +262,7 @@ def decode_value(
             - "bitX": Extracts bit number X (e.g., "bit3").
             - "nbitX": Negation of bit X (e.g., "nbit2").
             - "esp_mant": Big-endian IEEE-754 float divided by factor.
+            - "esp_mant_w": "esp_mant" power in W; values below 50 are kW.
             - "hexdate": 2-byte unsigned int formatted as "DD.MM".
             - "clockdate": 3-byte date → "YYYY-MM-DD".
             - "somwinmode": Map lookup for summer/winter mode.
@@ -289,7 +293,8 @@ def normalize_entry(entry: tuple[Any, ...] | dict[str, Any]) -> dict[str, Any]:
         entry: The sensor entry to normalize. If a tuple, it should contain
             (name, offset, length, decode, factor[, meta_dict]) where the
             optional 6th element is a dict with HA metadata keys: unit,
-            device_class, state_class, icon, translation_key.
+            device_class, state_class, icon, translation_key,
+            enabled_default.
 
     Returns:
         A dictionary containing the normalized sensor entry.
@@ -311,6 +316,7 @@ def normalize_entry(entry: tuple[Any, ...] | dict[str, Any]) -> dict[str, Any]:
             "state_class": meta.get("state_class"),
             "icon": meta.get("icon"),
             "translation_key": meta.get("translation_key"),
+            "enabled_default": meta.get("enabled_default", True),
         }
     if isinstance(entry, dict):
         return entry
@@ -318,7 +324,7 @@ def normalize_entry(entry: tuple[Any, ...] | dict[str, Any]) -> dict[str, Any]:
     raise ValueError("Unsupported sensor entry format.")
 
 
-class THZGenericSensor(CoordinatorEntity, SensorEntity):
+class THZGenericSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
     """Represents a generic sensor entity for the THZ integration.
 
     This class is responsible for managing the state and properties of a
@@ -425,9 +431,12 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
         # Uses HA's standard _attr_ pattern - no explicit @property override.
         # See base_entity.py for rationale on avoiding @property overrides
         # for entity_registry_enabled_default.
-        self._attr_entity_registry_enabled_default = not should_hide_entity(
-            self._entity_name, entity_visibility
-        )
+        # A map entry can also be off by default on its own ("enabled_default":
+        # False), e.g. a reading that is less reliable than another one for the
+        # same quantity.
+        self._attr_entity_registry_enabled_default = bool(
+            e.get("enabled_default", True)
+        ) and not should_hide_entity(self._entity_name, entity_visibility)
 
         # Entity-ID naming style: independent of translation_key/unique_id.
         # NOTE: Home Assistant has no "_attr_suggested_object_id" hook --
@@ -634,6 +643,7 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
     _subdevice: str | None = None
     _subdevice_device_name: str | None = None
     _subdevice_area: str | None = None
+    _subdevice_via_device_id: str | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -643,4 +653,5 @@ class THZGenericSensor(CoordinatorEntity, SensorEntity):
             self._subdevice,
             self._subdevice_device_name,
             self._subdevice_area,
+            self._subdevice_via_device_id,
         )

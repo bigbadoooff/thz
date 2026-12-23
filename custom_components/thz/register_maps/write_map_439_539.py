@@ -352,7 +352,7 @@ WRITE_MAP = {
     "p11DHWsetManualTemp": {
         "command": "0A0580",
         "min": "10",
-        "max": "55",
+        "max": "65",
         "unit": " °C",
         "step": 0.1,
         "type": "number",
@@ -1008,17 +1008,6 @@ WRITE_MAP = {
         "device_class": "measurement",
         "icon": "mdi:clock-outline",
         "decode_type": "9holy",
-    },
-    "party-time": {
-        "command": "0A05D1",
-        "min": "00:00",
-        "max": "23:59",
-        "unit": "",
-        "step": "",
-        "type": "time",
-        "device_class": "measurement",
-        "icon": "mdi:calendar-clock",
-        "decode_type": "8party",
     },
     "programHC1_Mo_0": {
         "command": "0B1410",

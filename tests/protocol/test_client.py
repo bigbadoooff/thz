@@ -201,6 +201,7 @@ class TestExchangeOnce:
             (b"\x01\x02\x03\x10\x03", "CRC error in request"),
             (b"\x01\x03\x04\x10\x03", "command not known"),
             (b"\x01\x04\x05\x10\x03", "unknown register"),
+            (bytes.fromhex("0105e60a05d11003"), "cannot be written"),
             (b"\x01\x99\x01\x10\x03", "unknown answer"),
             (b"\x01\x00\x00\x0a\x10\x03", "CRC error in answer"),
         ],
@@ -472,6 +473,22 @@ class TestAsyncInitialize:
             await device.async_initialize()
         probe.assert_awaited_once()
         assert device.has_cooling is has_cooling
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("setting", "has_cooling"), [("present", True), ("absent", False)]
+    )
+    async def test_forced_cooling_hardware_skips_the_probe(self, setting, has_cooling):
+        device, _ = _device(cooling_hardware=setting)
+        with (
+            patch.object(device, "read_firmware_version", return_value="539"),
+            patch.object(device, "_probe_cooling_support") as probe,
+        ):
+            await device.async_initialize()
+        probe.assert_not_awaited()
+        assert device.has_cooling is has_cooling
+        cooling_blocks = device.register_map_manager.get_all_registers()
+        assert ("pxx0A0648" in cooling_blocks) is has_cooling
 
     @pytest.mark.asyncio
     async def test_override_selects_the_maps_but_keeps_the_reported_version(self):

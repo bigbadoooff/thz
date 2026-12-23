@@ -55,6 +55,19 @@ FIRMWARE_PROFILE_LABELS: dict[str, str] = {
     "539technician": "5.39 Technician",
 }
 
+# Cooling hardware (reconfigure "cooling_hardware" field). "auto" lets
+# THZDevice probe for active cooling on 5.x+ firmware; "present" and
+# "absent" skip the probe and force the answer, for devices it misjudges.
+CONF_COOLING_HARDWARE = "cooling_hardware"
+COOLING_HARDWARE_AUTO = "auto"
+COOLING_HARDWARE_PRESENT = "present"
+COOLING_HARDWARE_ABSENT = "absent"
+COOLING_HARDWARE_LABELS: dict[str, str] = {
+    COOLING_HARDWARE_AUTO: "Auto-detect",
+    COOLING_HARDWARE_PRESENT: "Present",
+    COOLING_HARDWARE_ABSENT: "Absent",
+}
+
 # Entity ID naming style (config-flow "entity_id_style" field).
 # "default" keeps this integration's own descriptive entity_id slugs
 # (unchanged behaviour). "fhem" instead derives the entity_id from the RAW
@@ -97,6 +110,13 @@ ENTITY_ID_STYLE_LABELS: dict[str, str] = {
 # newly disabled) to match the new one. An entity a user has
 # manually toggled by hand is left alone either way.
 CONF_ENTITY_VISIBILITY = "entity_visibility"
+
+# Options-flow setting: post the results of the raw register services
+# (read_raw_register, scan_raw_registers) as persistent notifications. The
+# services return their results either way; callers that use the response,
+# such as dashboard cards, can turn the notifications off.
+CONF_RAW_REGISTER_NOTIFICATIONS = "raw_register_notifications"
+DEFAULT_RAW_REGISTER_NOTIFICATIONS = True
 ENTITY_VISIBILITY_DEFAULT = "default"
 ENTITY_VISIBILITY_EXTENDED = "extended"
 ENTITY_VISIBILITY_ALL = "all"
@@ -111,6 +131,14 @@ ENTITY_VISIBILITY_LABELS: dict[str, str] = {
 # they default to hidden regardless of tier, and are only shown when this
 # is explicitly enabled.
 CONF_ENABLE_HC2 = "enable_hc2"
+
+# __init__.py's own bookkeeping in entry.data, recording the tier/HC2 state
+# last applied to the entity registry. Not user-facing settings: a reload
+# listener comparing entry.data for a reconfigure (e.g. advisor_coordinator.py)
+# must ignore these, since applying them is part of every setup, not a
+# reconfigure.
+DATA_ENTITY_VISIBILITY_APPLIED = "_entity_visibility_applied"
+DATA_ENTITY_HC2_APPLIED = "_entity_hc2_applied"
 
 # Group entities into functional sub-devices (heating circuits, hot water,
 # ventilation, compressor, solar, cooling) linked to the heat pump; see
@@ -277,6 +305,21 @@ def get_write_group_for_key(key: str) -> str:
     return "advanced"
 
 
+# Ventilation settings that the p13+ rule would class as advanced, but that
+# users set day-to-day: the run time of unscheduled ventilation per stage,
+# its start, and the party fan stage (lower-case parameter names).
+ALWAYS_SHOWN_PARAMETERS: frozenset[str] = frozenset(
+    {
+        "p43unschedvent3",
+        "p44unschedvent2",
+        "p45unschedvent1",
+        "p46unschedvent0",
+        "p99startunschedvent",
+        "p99fanstageparty",
+    }
+)
+
+
 def _classify_hidden_category(entity_name: str) -> str | None:
     """Classify entity_name into a hiding category, or None if never hidden.
 
@@ -312,6 +355,9 @@ def _classify_hidden_category(entity_name: str) -> str | None:
     # Time plan/program entities
     if "program" in name_lower:
         return "schedule"
+
+    if name_lower in ALWAYS_SHOWN_PARAMETERS:
+        return None
 
     # Advanced technical parameters: p13-p99 which are technical settings
     # that most users don't need to adjust

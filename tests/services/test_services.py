@@ -160,6 +160,37 @@ class TestScanRawRegisters:
         create.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_scan_without_notification_when_option_off(self):
+        from custom_components.thz import notify
+        from custom_components.thz.const import CONF_RAW_REGISTER_NOTIFICATIONS
+
+        create = notify.persistent_notification.async_create
+        create.reset_mock()
+        hass = _mock_hass()
+        device = _mock_device()
+        device.async_execute = AsyncMock(return_value=bytes.fromhex("0100" + "1234"))
+        hass.data[DOMAIN]["entry1"] = {"device": device}
+        build = hass.config_entries.async_entries.side_effect
+
+        def _with_options(domain):
+            entries = build(domain)
+            for entry in entries:
+                entry.options = {CONF_RAW_REGISTER_NOTIFICATIONS: False}
+            return entries
+
+        hass.config_entries.async_entries.side_effect = _with_options
+
+        async_setup_services(hass)
+        handler = _handler_for(hass, "scan_raw_registers")
+
+        call = MagicMock()
+        call.data = {"pattern": "0A0176"}
+        result = await handler(call)
+
+        assert result["summary"]["success_count"] == 1
+        create.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_scan_with_range_and_errors_included(self):
         hass = _mock_hass()
         device = _mock_device()

@@ -114,6 +114,12 @@ import struct
 value = struct.unpack('>f', data_bytes)[0]  # Big-endian float
 ```
 
+The power readings `actualPower_Qc` and `actualPower_Pel` in `pxxFB` use
+`esp_mant_w`. Firmware sends them in W or in kW, and 5.39 mixes both in the
+same frame. A running compressor draws at least 450 W, and no device delivers
+50 kW of heat, so `esp_mant_w` takes a value above 0 and below 50 as kW and
+multiplies it by 1000.
+
 ## Byte Order Considerations
 
 ### Read Registers

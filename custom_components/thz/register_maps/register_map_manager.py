@@ -13,6 +13,7 @@ from . import (
     readings_map_439,  # noqa: F401
     readings_map_509,  # noqa: F401
     readings_map_539,  # noqa: F401
+    readings_map_759,  # noqa: F401
     register_map_206,  # noqa: F401
     register_map_214,  # noqa: F401
     register_map_214j,  # noqa: F401
@@ -30,13 +31,14 @@ from .model import ReadField, WriteParam, normalize_field_name
 
 _LOGGER = logging.getLogger(__name__)
 
-# Cooling-only entries within the 5.39 maps.
+# Cooling-only entries within the 5.39 maps. Passive cooling
+# (p75passiveCooling) is a ventilation function that works without the
+# cooling hardware, so it is not listed here.
 _COOLING_READ_BLOCKS: frozenset[str] = frozenset(
     {"pxx0A0648", "pxx0B0264", "pxx0C0264"}
 )
 _COOLING_WRITE_KEYS: frozenset[str] = frozenset(
     {
-        "p75passiveCooling",
         "p99CoolingHC1Switch",
         "p99CoolingHC1AreaFan",
         "p99CoolingHC1SetTemp",
@@ -96,10 +98,18 @@ FIRMWARE_MAPS = {
         "write": ["write_map_439_539", "write_map_539"],
         "read": ["readings_map_439", "readings_map_539"],
     },
-    # 7.59 (e.g. LWZ 5) uses the 5.39 maps.
+    # 7.59 (e.g. LWZ 5) uses the 5.39 write map and the 5.39 readings
+    # without the blocks 7.59 does not answer (see readings_map_759).
     "759": {
         "write": ["write_map_439_539", "write_map_539"],
-        "read": ["readings_map_439", "readings_map_539"],
+        "read": ["readings_map_439", "readings_map_759"],
+    },
+    # 7.02 uses the 4.39 maps like the fallback below, but its pxxFC
+    # date/time block has a different layout and decodes as garbage.
+    "702": {
+        "write": ["write_map_439_539", "write_map_439"],
+        "read": ["readings_map_439"],
+        "drop": ["pxxFC"],
     },
     # Fallback for any firmware string not listed above (e.g. "438", "437",
     # "440" — off-by-a-point-release 4.3x builds we don't have a dedicated
@@ -187,6 +197,11 @@ class BaseRegisterMapManager:
                 merged, self._load_map(m, self._map_attr_for_base, entry_type)
             )
 
+        # Blocks the firmware answers with a layout the maps cannot decode.
+        cfg = FIRMWARE_MAPS.get(firmware_version, FIRMWARE_MAPS["default"])
+        for block in cfg.get("drop", []):
+            merged.pop(block, None)
+
         self._merged_map = merged
 
     def _select_maps_for_firmware(
@@ -221,7 +236,7 @@ class BaseRegisterMapManager:
         self, module_name: str, register_map: dict[str, Any]
     ) -> dict[str, Any]:
         """Remove cooling-only entries from 5.39 maps for non-cooling devices."""
-        if module_name == "readings_map_539":
+        if module_name in ("readings_map_539", "readings_map_759"):
             return {
                 k: v for k, v in register_map.items() if k not in _COOLING_READ_BLOCKS
             }

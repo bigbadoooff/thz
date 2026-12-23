@@ -93,6 +93,14 @@ class _FakeConfigFlow(metaclass=_FakeConfigFlowMeta):
         self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_abort(reason=reason)
 
+    def async_update_and_abort(self, entry, *, unique_id, data, reason):
+        # Unlike async_update_reload_and_abort: no reload. Used when the
+        # entry's own update listener owns that (see advisor_coordinator.py).
+        self.hass.config_entries.async_update_entry(
+            entry, unique_id=unique_id, data=data
+        )
+        return self.async_abort(reason=reason)
+
     def _abort_if_unique_id_configured(self):
         entries = self.hass.config_entries.async_entries(DOMAIN)
         for entry in entries:
@@ -548,6 +556,7 @@ class TestAsyncStepReconfigure:
         flow.context = {"entry_id": "abc123"}
         entry = MagicMock()
         entry.entry_id = "abc123"
+        entry.runtime_data.advisor = None  # no update listener -> flow reloads
         entry.data = {
             "connection_type": CONNECTION_IP,
             CONF_HOST: "10.0.0.5",
@@ -572,9 +581,41 @@ class TestAsyncStepReconfigure:
         assert kwargs["unique_id"] == "ip-10.0.0.5"
 
     @pytest.mark.asyncio
+    async def test_with_an_advisor_updates_the_entry_without_reloading(self, flow):
+        """Issue #284: the advisor's update listener owns the reload instead.
+
+        Calling async_update_reload_and_abort here too, on an entry that
+        also has an update listener, is what newer Home Assistant warns
+        about (and will refuse from 2026.12).
+        """
+        flow.context = {"entry_id": "abc123"}
+        entry = MagicMock()
+        entry.entry_id = "abc123"
+        entry.runtime_data.advisor = MagicMock()  # has an update listener
+        entry.data = {
+            "connection_type": CONNECTION_IP,
+            CONF_HOST: "10.0.0.5",
+            CONF_PORT: 2323,
+            "refresh_intervals": {"p01": 300},
+        }
+        flow.hass.config_entries.async_get_entry.return_value = entry
+
+        result = await flow.async_step_reconfigure(
+            {"refresh_p01": 500, "read_p01": True}
+        )
+
+        assert result == {"type": "abort", "reason": "reconfigured"}
+        flow.hass.config_entries.async_update_entry.assert_called_once()
+        _, kwargs = flow.hass.config_entries.async_update_entry.call_args
+        assert kwargs["data"]["refresh_intervals"] == {"p01": 500}
+        # Not this flow's job when the entry has an advisor -- see above.
+        flow.hass.config_entries.async_schedule_reload.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_changed_host_updates_the_unique_id(self, flow):
         flow.context = {"entry_id": "abc123"}
         entry = MagicMock(entry_id="abc123", unique_id="ip-10.0.0.5")
+        entry.runtime_data.advisor = None
         entry.data = {"connection_type": CONNECTION_IP, CONF_HOST: "10.0.0.5"}
         flow.hass.config_entries.async_get_entry.return_value = entry
         flow.hass.config_entries.async_entries.return_value = [entry]
@@ -605,6 +646,7 @@ class TestAsyncStepReconfigure:
         flow.context = {"entry_id": "abc123"}
         entry = MagicMock()
         entry.entry_id = "abc123"
+        entry.runtime_data.advisor = None
         entry.data = {
             "connection_type": CONNECTION_USB,
             CONF_DEVICE: "/dev/ttyUSB0",
@@ -656,6 +698,25 @@ class TestReconfigureSchema:
         required_args = [c.args for c in mock_required.call_args_list]
         assert any(CONF_HOST in args for args in required_args)
         assert any(CONF_PORT in args for args in required_args)
+
+    @pytest.mark.asyncio
+    async def test_cooling_hardware_field_keeps_the_stored_choice(self, flow):
+        with (
+            _no_serial_ports(),
+            patch.object(config_flow_module.vol, "Optional") as mock_optional,
+        ):
+            await flow.reconfigure_schema(
+                {
+                    "connection_type": CONNECTION_USB,
+                    CONF_DEVICE: "/dev/ttyUSB0",
+                    "cooling_hardware": "present",
+                }
+            )
+
+        calls = [c for c in mock_optional.call_args_list if c.args]
+        cooling = [c for c in calls if c.args[0] == "cooling_hardware"]
+        assert len(cooling) == 1
+        assert cooling[0].kwargs["default"] == "present"
 
     @pytest.mark.asyncio
     async def test_defaults_none_falls_back_to_empty_dict(self, flow):
@@ -730,6 +791,15 @@ class TestAvailableReadBlocks:
         assert "pxxFB" in blocks
         assert "pxx0A0648" not in blocks
 
+    def test_unloaded_entry_with_cooling_present_offers_the_cooling_blocks(self):
+        entry = MagicMock(spec=["data"])
+        entry.data = {
+            "firmware": "539",
+            "cooling_hardware": "present",
+            "refresh_intervals": {},
+        }
+        assert "pxx0A0648" in config_flow_module._available_read_blocks(entry)
+
     def test_unloaded_entry_without_intervals_offers_nothing_extra(self):
         entry = MagicMock(spec=["data"])
         entry.data = {"firmware": "539"}
@@ -744,3 +814,12 @@ class TestReconfigureBlockSelection:
         updated = config_flow_module.merge_reconfigure_input(data, {"alias": "new"})
         assert updated["selected_read_blocks"] == ["pxxFB"]
         assert "refresh_intervals" not in updated
+
+
+def test_config_flow_offers_the_options_flow():
+    class _Flow:
+        pass
+
+    with patch.object(config_flow_module, "THZOptionsFlow", _Flow):
+        flow = THZConfigFlow.async_get_options_flow(MagicMock())
+    assert isinstance(flow, _Flow)

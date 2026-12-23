@@ -8,6 +8,7 @@ should_hide_entity_by_default test suite).
 
 import pytest
 
+from custom_components.thz.__init__ import _entity_should_be_hidden
 from custom_components.thz.const import (
     ENTITY_VISIBILITY_ALL,
     ENTITY_VISIBILITY_DEFAULT,
@@ -185,3 +186,53 @@ class TestMixedCategoryNames:
     )
     def test_visible_with_the_flag_regardless_of_tier(self, visibility):
         assert should_hide_entity(self.NAME, visibility, enable_hc2=True) is False
+
+
+class TestVentilationSettingsShownByDefault:
+    """Ventilation settings set day-to-day are shown in every tier."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "p43UnschedVent3",
+            "p44UnschedVent2",
+            "p45UnschedVent1",
+            "p46UnschedVent0",
+            "p99startUnschedVent",
+            "p99FanStageParty",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "visibility",
+        [ENTITY_VISIBILITY_DEFAULT, ENTITY_VISIBILITY_EXTENDED, ENTITY_VISIBILITY_ALL],
+    )
+    def test_shown(self, name, visibility):
+        assert should_hide_entity(name, visibility) is False
+
+    def test_other_ventilation_parameters_stay_advanced(self):
+        assert should_hide_entity("p37Fanstage1AirflowInlet", "default") is True
+
+
+class TestRegistryReconcileUsesTheParameterName:
+    """The registry reconcile classifies the parameter at the end of the uid."""
+
+    def test_advanced_parameter_is_hidden(self):
+        assert _entity_should_be_hidden(
+            "thz_dev_set_0a0576_p37fanstage1airflowinlet",
+            "fan stage 1 airflow inlet",
+            ENTITY_VISIBILITY_DEFAULT,
+        )
+
+    def test_ventilation_setting_is_shown(self):
+        assert not _entity_should_be_hidden(
+            "thz_dev_set_0a0574_p43unschedvent3",
+            "unscheduled ventilation 3",
+            ENTITY_VISIBILITY_DEFAULT,
+        )
+
+    def test_advanced_parameter_is_shown_in_tier_all(self):
+        assert not _entity_should_be_hidden(
+            "thz_dev_set_0a0576_p37fanstage1airflowinlet",
+            "fan stage 1 airflow inlet",
+            ENTITY_VISIBILITY_ALL,
+        )

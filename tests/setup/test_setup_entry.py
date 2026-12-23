@@ -156,7 +156,10 @@ class TestAsyncSetupEntry:
 
         assert result is True
         mock_cls.assert_called_once_with(
-            connection="usb", port="/dev/ttyUSB0", firmware_override="auto"
+            connection="usb",
+            port="/dev/ttyUSB0",
+            firmware_override="auto",
+            cooling_hardware="auto",
         )
         stored = entry.runtime_data
         assert stored.device is device
@@ -178,8 +181,25 @@ class TestAsyncSetupEntry:
 
         assert result is True
         mock_cls.assert_called_once_with(
-            connection="ip", host="10.0.0.5", tcp_port=2323, firmware_override="auto"
+            connection="ip",
+            host="10.0.0.5",
+            tcp_port=2323,
+            firmware_override="auto",
+            cooling_hardware="auto",
         )
+
+    @pytest.mark.asyncio
+    async def test_cooling_hardware_setting_reaches_the_device(self):
+        hass = _mock_hass()
+        entry = _mock_config_entry(cooling_hardware="absent")
+
+        with _patched_setup(
+            device=_fake_device(),
+            coordinator_factory=lambda *a, **kw: _fake_coordinator(),
+        ) as mock_cls:
+            await thz_module.async_setup_entry(hass, entry)
+
+        assert mock_cls.call_args.kwargs["cooling_hardware"] == "absent"
 
     @pytest.mark.asyncio
     async def test_invalid_connection_type_raises(self):

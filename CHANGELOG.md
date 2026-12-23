@@ -4,7 +4,226 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
-## [Unreleased]
+## [0.7.4] – 2026-12-22
+
+### Bug Fixes
+
+- **Electric power in W on firmware 5.39** (#293): an LWZ 404 on 5.39 sends
+  `actualPower_Qc` in W but `actualPower_Pel` in kW, so the electric power
+  showed e.g. 1.84 W instead of 1840 W and the current COP was wrong. Both
+  power readings now detect the unit from the value: a running compressor
+  draws at least 450 W and no device delivers 50 kW of heat, so a value
+  above 0 and below 50 is taken as kW and converted to W. Firmware 4.39
+  keeps its fixed kW conversion.
+
+---
+
+## [0.7.3] – 2026-12-19
+
+### Added
+
+- **`thz.set_schedule_slot` and `thz.clear_schedule_slot`** (#289): write or
+  clear both times of a program slot in one device write. `time.set_value`
+  and `thz.clear_value` change only one half of the slot, so creating an
+  unset slot passed through a half-set slot, which an LWZ 403 SOL (firmware
+  4.39) refused. See [docs/services.md](docs/services.md#thzset_schedule_slot-and-thzclear_schedule_slot).
+
+- **Option to turn off the raw-register notifications** (#290): *Show raw
+  register results as notifications* in the integration's options. On by
+  default; turned off, `read_raw_register` and `scan_raw_registers` still
+  return their results and log errors but post no persistent notification,
+  so dashboard cards and automations that read registers regularly leave
+  none behind. See [docs/read-raw-register-service.md](docs/read-raw-register-service.md).
+
+- **New Reconfigure option "Cooling hardware"**: *Auto-detect* (default)
+  runs the cooling probe; *Present* or *Absent* skips it and forces the
+  answer, for devices the probe misjudges. It is only read, never written
+  to the heat pump.
+
+### Changes
+
+- **Passive cooling is back on devices without active cooling** (#291).
+  `p75passiveCooling` is a ventilation function and no longer depends on
+  the cooling probe. The probe itself now also reads the HC1 cooling
+  switch (`0B0287`): a 5.x device counts as cooling-capable if the switch
+  is on or the cooling energy counter (`0A0648`) is non-zero, so a device
+  that can cool but never has keeps its cooling entities. Like the other
+  advanced parameters, the select is disabled by default.
+
+- **Firmware 7.02 no longer reads the date/time block `pxxFC`** (#271),
+  which it answers in a layout that decoded as garbage.
+
+---
+
+## [0.7.2] – 2026-12-03
+
+This release also contains everything from
+[0.7.2-beta.1](https://github.com/bigbadoooff/thz/releases/tag/v0.7.2-beta.1)
+(fault memory read as a ring buffer, fault events for faults stored while
+Home Assistant was not running).
+
+### Changes
+
+- **Fault status now also follows the heat pump's own service symbol**
+  (register `0A0176`, bit "service"), not just the D1 log. Found from a
+  real fault: resetting the control unit cleared the symbol but
+  `thz.acknowledge_faults` had never actually been called, so *Fault
+  status* stayed `Fault` for weeks; and a later re-trip of the same fault
+  lit the symbol again without D1 gaining a second record, which the D1-only
+  tracker had no way to see. Resetting the control unit (the symbol going
+  off) now acknowledges D1 automatically, the same as the service would;
+  while the symbol is lit, status stays `Fault` regardless of
+  acknowledgement, since only the device (or its owner, at the panel) can
+  clear that signal. Firmware or configurations without that block are
+  unaffected. See [docs/fault-memory.md](docs/fault-memory.md#the-service-symbol).
+
+- **Controller advisor** (firmware 5.39 and 7.x). A model of the heating
+  control of the LWZ 5 CS Premium with a simulation and a parameter
+  advisor. New read-only sensors show the relative power the model
+  predicts, its deviation from the measured one, the margins to the
+  compressor stop and start thresholds, and the model error over the last
+  10 days. *Advisor: Possible Saving* ranks candidate settings by
+  simulated cost per day at equal room temperature and recommends the
+  best, only when the model passes its self-test and the saving is at
+  least 2 %; a button runs it on demand. Candidates come from a local
+  pattern search over the P-component, room influence, and the heating
+  curve's low end and gradient, starting from today's settings and
+  refining down to each one's own resolution — not a fixed handful of
+  points, and (unlike earlier in this series) the curve's slope is now
+  searched too, not just its offset. KP and the
+  feed-forward are fitted to the history when the model passes its
+  self-test with them; the integration's new options (**Configure**) hold
+  the values otherwise. The advisor never writes to the heat pump. Adds
+  numpy as a requirement. For the building model, external power sensors
+  can replace the heat pump's own values, and the heating power can be
+  computed from the flow rate × (flow − return temperature). Without any
+  electric power value the COP is estimated with Carnot, and the saving is
+  shown as a lower bound. *Advisor: Recommendation* carries the same
+  sentence as *Advisor: Possible Saving*'s `recommendation` attribute, but
+  as the sensor's own state, so it is visible without opening that
+  sensor's attributes. See [docs/advisor.md](docs/advisor.md).
+- **The README is a short overview now.** The details moved to topic pages
+  under `docs/`: entities, fault memory, services, configuration,
+  firmware, troubleshooting, the heating control (formulas and background)
+  and the advisor, each linked from the README.
+- **The two flow rate sensors have their own names** (#286). *Flow Rate*
+  (`flowRate` in `pxxFB`) is the water flow through the unit: about
+  14 l/min with the heating circuit pump, about 26 l/min with the hot
+  water pump, 0 when both stand. It keeps the translation key `flow_rate`.
+  The single-register reading `sFlowRate` (`pxx0A033B`) is now *Flow Rate
+  (Sensor)* with the key `flow_rate_sensor`, so dashboards and cards that
+  look entities up by translation key find the right one. Both keep their
+  entity IDs and history.
+- **Flow Rate (Sensor) is disabled by default** on 5.09, 5.39 and 7.09
+  (#286). New installations show only the reliable *Flow Rate*; existing
+  entities stay as they are and can be disabled under the entity's
+  settings.
+- **A party replacement in the automation examples.** Since the party
+  program can only be set at the display, `docs/automations.md` has a
+  script that runs the ventilation at the party fan stage for the party's
+  length (unscheduled ventilation, which ends by itself) and switches to day
+  mode, with a timer that switches back. It uses only parameters of the
+  4.39 maps, so it works on every 4.x, 5.x and 7.x firmware and on unknown
+  firmware; a test runs it on each of them.
+- **Ventilation settings used day-to-day are visible by default.** The run
+  times of unscheduled ventilation (p43–p46), *Start Unscheduled
+  Ventilation* and *Fan Stage Party* are no longer counted as advanced
+  parameters, so the party example works right after setup. Installations
+  where they are disabled can enable them under the entity's settings.
+- **The README shows the Heat Pump Hydraulic Card**, whose `thz` preset
+  draws the heat pump, hot water tank and heating circuit from this
+  integration's entities.
+- **The manual hot water setpoint goes up to 65 °C** on firmware 4.x, 5.x
+  and 7.x. *DHW Temperature Manual* (`p11DHWsetManualTemp`) stopped at
+  55 °C; the range is now 10-65 °C.
+
+### Bug Fixes
+
+- **New installations keep advanced parameters hidden.** With the
+  *Default* entity visibility, setup created the advanced parameters
+  (p13 and higher, e.g. airflows, passive cooling, pump rates, frost
+  protection) disabled and then enabled them again, followed by a reload
+  of the integration: the check against the entity registry did not
+  recognise the parameter name inside the unique ID. New installations now
+  get them disabled, as documented, and set up without the extra reload.
+  Existing installations keep their entities as they are until the entity
+  visibility is changed in the options.
+- **Party time is read-only on firmware 4.x, 5.x and 7.x.** Setting *Party
+  Time* or *Party Time End* failed with "Device rejected the write: unknown
+  answer 0105e60a05d11003". The controller refuses writes to the party
+  register `0A05D1` over the serial interface: on 7.59 it refused even the
+  value its display had just stored, and FHEM removed the setting in 2014
+  because it never worked. The two time entities are gone; set the party on
+  the heat pump's display. The *Party Time* sensor still shows the period
+  (`start--end`), which on 7.59 was confirmed against the display. The leftover entities show as unavailable and can
+  be deleted. Backups that contain `party-time` restore everything else and
+  list it as skipped. The poll-interval option for this block was
+  mislabelled *Compressor Operating Hours* and is now *Party Time*.
+- **A clearer message when the heat pump refuses a write.** The answer
+  `01 05` now reads "the register cannot be written over this interface"
+  instead of "unknown answer".
+- **No more meaningless flow rate and compressor power readings on 7.59**
+  (#286). On firmware 7.59 the registers `pxx0A033B` (`sFlowRate`) and
+  `pxx0A069B` (`sComprRelPower`) both returned the same pair of unrelated
+  raw values (about 17 and 220-240), whatever the pumps and the compressor
+  did. Both are no longer polled on 7.59; their entities become
+  unavailable and can be removed. *Flow Rate* (`pxxFB`) and *Heating
+  Relative Power* (`pxx0A069A`) are unaffected.
+- **The compressor sensor follows the display** (#269). On some firmware,
+  such as 7.02, the compressor bit of `pxxFB` stayed on while the
+  compressor was off. The *Compressor* binary sensor now reads the bit of
+  sDisplay (`pxx0A0176`), which shows what the heat pump's display shows,
+  and falls back to `pxxFB` when sDisplay is not polled. The sensor keeps
+  its entity ID and history.
+- **No more `via_device` deprecation warnings at startup.** With the split
+  into sub-devices on, newer Home Assistant versions warned once per
+  platform that `via_device` stops working in 2027.8.0. Sub-devices are now
+  linked to the heat pump by its device registry id (`via_device_id`);
+  older Home Assistant versions keep the previous link.
+- **`thz.read_raw_register` accepts block names as the logs show them.**
+  `pxx0A091A` and `0x0A091A` now read the block `0A091A`, as they already
+  did for `thz.refresh_block`; before, they failed as invalid hex. Both
+  services also ignore quotes around the value. An invalid command is
+  logged as a warning without a traceback.
+- **Reconfigure on an entry with the advisor no longer reloads twice**
+  (#284). The advisor's update listener and `async_step_reconfigure` both
+  reloaded the entry; Home Assistant logged a deprecation warning for it
+  and will refuse it in 2026.12. Reconfigure now only updates an entry
+  that has the advisor (no direct reload), and the listener reloads it
+  itself when it sees `entry.data` has changed, instead of just
+  refreshing the advisor as it does for an options-only change. Entries
+  without the advisor are unaffected.
+- **Fixed a self-reload the #284 fix introduced.** `__init__.py` writes its
+  applied entity-visibility-tier (and HC2) bookkeeping back to `entry.data`
+  on every setup, not only a reconfigure. The advisor's new update listener
+  saw that write as an external reconfigure and scheduled its own reload —
+  and since Home Assistant starts update listeners eagerly, that happened
+  nested inside the very setup still applying the tier, so *every* setup
+  reloaded the entry a second time right after finishing, and reconfiguring
+  twice reloaded it twice. The listener now leaves those two bookkeeping
+  keys out of its comparison.
+
+## [0.7.2-beta.1] – 2026-10-05
+
+### Bug Fixes
+
+- **Fault memory is read as a ring buffer** (#262). The heat pump writes a
+  new fault over the oldest of its ten records in place and keeps the write
+  position in byte 3 of D1. The integration treated D1 as a list that
+  shifts, so once all ten slots were used *Latest fault* showed the wrong
+  record and every new fault marked all ten records as new. The records are
+  now put in order from the write position: *Latest fault* is the newest
+  record, the `entries` attributes are newest first, and only the record
+  that was really written counts as new. An acknowledgement saved by an
+  older version stays valid.
+- **The fault event fires for faults stored while Home Assistant was not
+  running.** It now remembers the records it has seen and fires for the
+  new ones after the start. On the first start after the update it takes
+  the current history as the baseline, as before.
+- **Several new faults in one poll fire one event each.** Automations saw
+  only the last one before.
+
+## [0.7.1] – 2026-09-30
 
 ### Bug Fixes
 

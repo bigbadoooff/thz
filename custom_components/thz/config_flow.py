@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_DEVICE, CONF_HOST, CONF_PORT
+from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     AreaSelector,
     SelectSelector,
@@ -24,6 +25,7 @@ import voluptuous as vol
 
 from .const import (
     CONF_CONNECTION_TYPE,
+    CONF_COOLING_HARDWARE,
     CONF_DEVICE_IDENTIFIER,
     CONF_ENABLE_HC2,
     CONF_ENTITY_ID_STYLE,
@@ -32,6 +34,9 @@ from .const import (
     CONF_SPLIT_DEVICES,
     CONNECTION_IP,
     CONNECTION_USB,
+    COOLING_HARDWARE_AUTO,
+    COOLING_HARDWARE_LABELS,
+    COOLING_HARDWARE_PRESENT,
     DEFAULT_BAUDRATE,
     DEFAULT_PORT,
     DEFAULT_SPLIT_DEVICES_NEW_ENTRY,
@@ -49,6 +54,7 @@ from .const import (
 )
 from .devices import entry_unique_id
 from .exceptions import DEVICE_ERRORS
+from .options_flow import THZOptionsFlow
 from .register_maps.register_map_manager import RegisterMapManager
 from .runtime_data import loaded_runtime_data
 from .thz_device import THZDevice
@@ -137,8 +143,9 @@ def _available_read_blocks(entry: config_entries.ConfigEntry) -> list[str]:
 
     A loaded entry knows its register maps; otherwise (setup failed or is
     retrying) the maps of the firmware stored at setup, or of the forced
-    profile, are used, without the cooling blocks: whether the heat pump
-    has cooling is only known once it answered. No device access either way.
+    profile, are used. The cooling blocks are included only if cooling
+    hardware is set to present: on "auto", whether the heat pump has
+    cooling is only known once it answered. No device access either way.
     """
     runtime_data = loaded_runtime_data(entry)
     if runtime_data is not None:
@@ -153,8 +160,9 @@ def _available_read_blocks(entry: config_entries.ConfigEntry) -> list[str]:
     )
     if not firmware:
         return []
+    has_cooling = entry.data.get(CONF_COOLING_HARDWARE) == COOLING_HARDWARE_PRESENT
     return list(
-        RegisterMapManager(str(firmware), has_cooling=False).get_all_registers()
+        RegisterMapManager(str(firmware), has_cooling=has_cooling).get_all_registers()
     )
 
 
@@ -165,6 +173,14 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # 1.2: CONF_DEVICE_IDENTIFIER in the entry data; 1.4: unique_ids carry
     # it (async_migrate_entry).
     MINOR_VERSION = 4
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> THZOptionsFlow:
+        """Return the options flow (advisor settings)."""
+        return THZOptionsFlow()
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -343,6 +359,18 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if other.entry_id != entry.entry_id
             ):
                 return self.async_abort(reason="already_configured")
+            runtime_data = getattr(entry, "runtime_data", None)
+            if runtime_data is not None and runtime_data.advisor is not None:
+                # The advisor's update listener is this entry's one path to
+                # a reload (see advisor_coordinator.py's module docstring);
+                # calling async_update_reload_and_abort here too is exactly
+                # what Home Assistant has started warning about.
+                return self.async_update_and_abort(
+                    entry,
+                    unique_id=unique_id,
+                    data=updated_data,
+                    reason="reconfigured",
+                )
             return self.async_update_reload_and_abort(
                 entry, unique_id=unique_id, data=updated_data, reason="reconfigured"
             )
@@ -428,6 +456,15 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 default=defaults.get(CONF_FIRMWARE_OVERRIDE, FIRMWARE_OVERRIDE_AUTO),
             )
         ] = _translated_select(FIRMWARE_PROFILE_LABELS, CONF_FIRMWARE_OVERRIDE)
+
+        # Cooling hardware: "auto" probes on 5.x+ firmware; "present" or
+        # "absent" overrides a probe that misjudges the device.
+        schema_dict[
+            vol.Optional(
+                CONF_COOLING_HARDWARE,
+                default=defaults.get(CONF_COOLING_HARDWARE, COOLING_HARDWARE_AUTO),
+            )
+        ] = _translated_select(COOLING_HARDWARE_LABELS, CONF_COOLING_HARDWARE)
 
         # Entity ID naming style: purely cosmetic, does not affect device
         # communication. "fhem" only changes HA's suggested_object_id for a

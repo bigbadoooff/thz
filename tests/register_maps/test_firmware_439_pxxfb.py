@@ -102,10 +102,35 @@ class TestFirmware439PowerScaling:
         assert decode_raw_value(raw, entry[3], entry[4]) == 2240.0
 
     @pytest.mark.parametrize("fw", ["539", "509", "709"])
-    def test_other_firmwares_keep_unscaled_power(self, fw):
+    def test_other_firmwares_detect_w_or_kw(self, fw):
         entry = _entries(RegisterMapManager(fw))["actualPower_Pel"]
+        assert entry[3] == "esp_mant_w"
         assert entry[4] == 1
         assert entry[5]["unit"] == "W"
+
+
+class TestEspMantWatts:
+    """5.39 sends Qc in W and Pel in kW in one frame (issue #293)."""
+
+    def test_watts_stay_watts(self):
+        raw = bytes.fromhex("45fdd75b")  # actualPower_Qc, 8122.92 W
+        assert decode_raw_value(raw, "esp_mant_w") == 8122.919
+
+    def test_kilowatts_become_watts(self):
+        raw = bytes.fromhex("3fec0832")  # actualPower_Pel, 1.844 kW
+        assert decode_raw_value(raw, "esp_mant_w") == 1844.0
+
+    @pytest.mark.parametrize("value", [0.0, 50.0, 450.0])
+    def test_zero_and_threshold_are_not_scaled(self, value):
+        assert decode_raw_value(struct.pack(">f", value), "esp_mant_w") == value
+
+    def test_just_below_threshold_is_kw(self):
+        assert decode_raw_value(struct.pack(">f", 49.5), "esp_mant_w") == 49500.0
+
+    def test_factor_applies_before_detection(self):
+        # 4.39-style kW scaling first turns 2.24 kW into 2240 W.
+        raw = struct.pack(">f", 2.24)
+        assert decode_raw_value(raw, "esp_mant_w", 0.001) == 2240.0
 
 
 class TestEspMantFactor:

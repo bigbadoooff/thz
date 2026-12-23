@@ -44,6 +44,10 @@ class MockEntity:
 class MockCoordinatorEntity(MockEntity):
     """Mock coordinator entity."""
 
+    def __class_getitem__(cls, _item):
+        """Accept CoordinatorEntity[...] like the generic class."""
+        return cls
+
     def __init__(self, coordinator):
         """Initialise with a coordinator reference."""
         self.coordinator = coordinator
@@ -51,6 +55,15 @@ class MockCoordinatorEntity(MockEntity):
     async def async_added_to_hass(self) -> None:
         """No-op stand-in for CoordinatorEntity's listener subscription."""
         return None
+
+    @property
+    def available(self) -> bool:
+        """Like CoordinatorEntity: available after a successful update."""
+        return bool(self.coordinator.last_update_success)
+
+    def _handle_coordinator_update(self) -> None:
+        """Like CoordinatorEntity: write the state."""
+        self.async_write_ha_state()
 
 
 class MockSensorEntity(MockEntity):
@@ -184,7 +197,17 @@ sys.modules["homeassistant.helpers.entity"] = entity_mock
 # Mock update coordinator module with mock classes
 update_coordinator_mock = MagicMock()
 update_coordinator_mock.CoordinatorEntity = MockCoordinatorEntity
-update_coordinator_mock.DataUpdateCoordinator = MagicMock
+
+
+class MockDataUpdateCoordinator(MagicMock):
+    """MagicMock that accepts DataUpdateCoordinator[...] like the generic class."""
+
+    def __class_getitem__(cls, _item):
+        """Return the class itself for any type argument."""
+        return cls
+
+
+update_coordinator_mock.DataUpdateCoordinator = MockDataUpdateCoordinator
 update_coordinator_mock.UpdateFailed = Exception
 sys.modules["homeassistant.helpers.update_coordinator"] = update_coordinator_mock
 
@@ -198,6 +221,7 @@ sys.modules["homeassistant.helpers.area_registry"] = MagicMock()
 sys.modules["homeassistant.helpers.entity_registry"] = MagicMock()
 sys.modules["homeassistant.helpers.selector"] = MagicMock()
 sys.modules["homeassistant.helpers.storage"] = MagicMock()
+sys.modules["homeassistant.helpers.recorder"] = MagicMock()
 sys.modules["homeassistant.helpers.translation"] = MagicMock()
 
 # Mock homeassistant.util (and its "dt" submodule, e.g. dt_util.now()/.utcnow()
@@ -217,6 +241,7 @@ sys.modules["homeassistant.util.dt"] = dt_util_mock
 # Mock components
 components_mock = MagicMock()
 sys.modules["homeassistant.components"] = components_mock
+sys.modules["homeassistant.components.recorder"] = MagicMock()
 
 # Mock diagnostics component
 diagnostics_mock = MagicMock()
@@ -334,6 +359,7 @@ climate_mock.ClimateEntity = MockClimateEntity
 climate_mock.ClimateEntityFeature = MockClimateEntityFeature
 climate_mock.HVACMode = MockHVACMode
 sys.modules["homeassistant.components.climate"] = climate_mock
+sys.modules["homeassistant.components.climate.const"] = climate_mock
 # Mock binary_sensor component
 binary_sensor_mock = MagicMock()
 binary_sensor_mock.BinarySensorEntity = MockBinarySensorEntity
