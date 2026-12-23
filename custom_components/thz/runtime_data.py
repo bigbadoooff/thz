@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .advisor_coordinator import AdvisorCoordinator
     from .fault_state import THZFaultTracker
     from .parameter_poller import ParameterPoller
+    from .power_unit import PowerUnitDetector
     from .register_maps.register_map_manager import (
         RegisterMapManager,
         RegisterMapManagerWrite,
@@ -56,6 +57,8 @@ class THZRuntimeData:
     # Set up when the firmware has the heating relative power: calibrates
     # the advisor's controller model and runs the advisor.
     advisor: AdvisorCoordinator | None = None
+    # Unit (W or kW) of the pxxFB power readings; None without such fields.
+    power_units: PowerUnitDetector | None = None
 
     def polled_coordinator(self, block: str) -> DataUpdateCoordinator[Any] | None:
         """Return the coordinator of a polled block the firmware has.

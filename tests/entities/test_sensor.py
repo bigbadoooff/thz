@@ -283,6 +283,49 @@ class TestTHZGenericSensor:
         )
         assert getattr(sensor, "_attr_entity_category", None) is None
 
+    @pytest.mark.parametrize(
+        ("unit", "expected"), [("kw", 1844.0), ("w", 1.844), ("auto", 1.844)]
+    )
+    def test_power_reading_uses_the_detected_unit(self, unit, expected):
+        from custom_components.thz.power_unit import PowerUnitDetector
+
+        power_units = PowerUnitDetector(
+            MagicMock(), {"actualPower_Pel": (0, 4, 1.0)}, {"actualPower_Pel": unit}
+        )
+        coord = MagicMock()
+        coord.data = bytes.fromhex("3fec0832")
+        entry = self._make_entry(
+            name="actualPower_Pel",
+            decode="esp_mant_w",
+            factor=1,
+            unit="W",
+            device_class="power",
+        )
+        sensor = THZGenericSensor(
+            coord,
+            entry=entry,
+            block=bytes.fromhex("FB"),
+            device_id="dev1",
+            power_units=power_units,
+        )
+        assert sensor.native_value == expected
+
+    def test_detector_only_scales_power_readings(self):
+        from custom_components.thz.power_unit import PowerUnitDetector
+
+        power_units = PowerUnitDetector(MagicMock(), {}, {})
+        coord = MagicMock()
+        coord.data = (215).to_bytes(4, "big")
+        sensor = THZGenericSensor(
+            coord,
+            entry=self._make_entry(),
+            block=bytes.fromhex("FB"),
+            device_id="dev1",
+            power_units=power_units,
+        )
+        assert sensor._power_units is None
+        assert sensor.native_value == 21.5
+
     def test_native_value_none_when_no_data(self):
         coord = MagicMock()
         coord.data = None

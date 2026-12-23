@@ -43,6 +43,8 @@ from .const import (
     ENTITY_VISIBILITY_DEFAULT,
     ENTITY_VISIBILITY_EXTENDED,
     FIRMWARE_OVERRIDE_AUTO,
+    POWER_UNIT_AUTO,
+    POWER_UNIT_OPTIONS,
     should_hide_entity,
 )
 from .coordinator_log import coordinator_logger
@@ -59,6 +61,12 @@ from .devices import (
 )
 from .exceptions import DEVICE_ERRORS, THZNotSupportedError
 from .parameter_poller import ParameterPoller
+from .power_unit import (
+    POWER_BLOCK,
+    STORAGE_VERSION as POWER_UNIT_STORAGE_VERSION,
+    PowerUnitDetector,
+    power_fields,
+)
 from .runtime_data import THZRuntimeData
 from .services import async_refresh_block as async_refresh_block, async_setup_services
 from .thz_device import THZDevice
@@ -178,6 +186,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         _daily_energy_store(hass, config_entry), register_manager.get_daily_blocks()
     )
     await daily_energy.async_load()
+    power_units = await _async_create_power_units(hass, config_entry, register_manager)
 
     coordinators, unsupported_blocks, failed_blocks = await _async_create_coordinators(
         hass,
@@ -195,6 +204,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         raise ConfigEntryNotReady(
             translation_domain=DOMAIN, translation_key="no_block_readable"
         )
+
+    if power_units is not None:
+        _watch_power_units(config_entry, power_units, coordinators.get(POWER_BLOCK))
 
     poller = ParameterPoller(
         hass, device, data.get("write_interval", DEFAULT_WRITE_INTERVAL)
@@ -217,6 +229,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         entity_id_prefix=entity_id_prefix,
         device_entry_id=device_entry.id,
         area_name=area_name(hass, data),
+        power_units=power_units,
     )
     config_entry.runtime_data = entry_data
     entry_data.advisor = async_setup_advisor(hass, config_entry)
@@ -278,6 +291,50 @@ def _daily_energy_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[Any]:
     """Return the store of the entry's daily energy counter state."""
     return Store(
         hass, DAILY_ENERGY_STORAGE_VERSION, f"{DOMAIN}.daily_energy.{entry.entry_id}"
+    )
+
+
+def _power_unit_store(hass: HomeAssistant, entry: ConfigEntry) -> Store[Any]:
+    """Return the store of the entry's detected power units."""
+    return Store(
+        hass, POWER_UNIT_STORAGE_VERSION, f"{DOMAIN}.power_unit.{entry.entry_id}"
+    )
+
+
+async def _async_create_power_units(
+    hass: HomeAssistant, config_entry: ConfigEntry, register_manager: Any
+) -> PowerUnitDetector | None:
+    """Create the power unit detector, or None without power fields."""
+    fields = power_fields(register_manager)
+    if not fields:
+        return None
+    overrides = {
+        name: config_entry.data.get(option, POWER_UNIT_AUTO)
+        for name, option in POWER_UNIT_OPTIONS.items()
+    }
+    power_units = PowerUnitDetector(
+        _power_unit_store(hass, config_entry), fields, overrides
+    )
+    await power_units.async_load()
+    return power_units
+
+
+@callback
+def _watch_power_units(
+    config_entry: ConfigEntry,
+    power_units: PowerUnitDetector,
+    coordinator: DataUpdateCoordinator[Any] | None,
+) -> None:
+    """Feed every pxxFB poll to the power unit detector.
+
+    Registered before the platforms add their entities, so the detector sees
+    a poll before the sensors show it.
+    """
+    if coordinator is None:
+        return
+    power_units.observe(coordinator.data)
+    config_entry.async_on_unload(
+        coordinator.async_add_listener(lambda: power_units.observe(coordinator.data))
     )
 
 
@@ -732,6 +789,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """
     ir.async_delete_issue(hass, DOMAIN, clock_drift_issue_id(entry.entry_id))
     await _daily_energy_store(hass, entry).async_remove()
+    await _power_unit_store(hass, entry).async_remove()
 
     # Get entity registry
     entity_reg = er.async_get(hass)

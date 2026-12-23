@@ -156,11 +156,15 @@
           "split_devices": "In Untergeräte aufteilen",
           "firmware_override": "Firmware-Profil überschreiben",
           "cooling_hardware": "Kühlung vorhanden",
-          "auto_sync_clock": "Uhrzeit automatisch synchronisieren"
+          "auto_sync_clock": "Uhrzeit automatisch synchronisieren",
+          "power_unit_qc": "Einheit der Heizleistung",
+          "power_unit_pel": "Einheit der elektrischen Leistung"
         },
         "data_description": {
           "split_devices": "Entitäten in Untergeräte gruppieren (Heizkreise, Warmwasser, Lüftung, Verdichter, Solar, Kühlung). Ändert die angezeigten Entitätsnamen; die Entitäts-IDs bleiben gleich.",
-          "cooling_hardware": "Ob die Wärmepumpe aktiv kühlen kann (ab Firmware 5.x). Automatisch erkennen liest den Kühlungsschalter und den Energiezähler der Kühlung; Vorhanden oder Nicht vorhanden wählen, falls die Erkennung falsch liegt."
+          "cooling_hardware": "Ob die Wärmepumpe aktiv kühlen kann (ab Firmware 5.x). Automatisch erkennen liest den Kühlungsschalter und den Energiezähler der Kühlung; Vorhanden oder Nicht vorhanden wählen, falls die Erkennung falsch liegt.",
+          "power_unit_qc": "Einheit, in der die Wärmepumpe die Heizleistung (actualPower_Qc) sendet. Automatisch erkennen lernt sie aus den Messwerten; W oder kW wählen, falls die Erkennung danebenliegt. Wird bei Firmware 4.39 und 2.x nicht verwendet.",
+          "power_unit_pel": "Einheit, in der die Wärmepumpe die elektrische Leistung (actualPower_Pel) sendet. Automatisch erkennen lernt sie aus den Messwerten; W oder kW wählen, falls die Erkennung danebenliegt. Wird bei Firmware 4.39 und 2.x nicht verwendet."
         }
       },
       "setup_ip": {
@@ -3039,6 +3043,13 @@
       "options": {
         "ip": "Netzwerk (ser2net)",
         "usb": "USB / Seriell"
+      }
+    },
+    "power_unit": {
+      "options": {
+        "auto": "Automatisch erkennen",
+        "w": "W",
+        "kw": "kW"
       }
     }
   },
