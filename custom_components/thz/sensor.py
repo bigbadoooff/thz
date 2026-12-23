@@ -49,6 +49,7 @@ from .devices import assign_subdevices, thz_device_info
 from .entity_id_style import resolve_suggested_object_id
 from .fault_sensor import async_setup_fault_sensors
 from .log_once import OncePerEpisode
+from .power_unit import POWER_DECODE_TYPE, PowerUnitDetector
 from .register_maps.register_map_manager import RegisterMapManager
 from .runtime_data import BlockCoordinator, THZConfigEntry
 from .value_codec import decode_raw_value
@@ -196,6 +197,7 @@ async def async_setup_entry(
                     entity_id_style=entity_id_style,
                     entity_visibility=entity_visibility,
                     entity_id_prefix=entity_id_prefix,
+                    power_units=entry_data.power_units,
                 )
             )
     assign_subdevices(sensors, config_entry)
@@ -262,7 +264,7 @@ def decode_value(
             - "bitX": Extracts bit number X (e.g., "bit3").
             - "nbitX": Negation of bit X (e.g., "nbit2").
             - "esp_mant": Big-endian IEEE-754 float divided by factor.
-            - "esp_mant_w": "esp_mant" power in W; values below 50 are kW.
+            - "esp_mant_w": "esp_mant" power, W or kW (see power_unit.py).
             - "hexdate": 2-byte unsigned int formatted as "DD.MM".
             - "clockdate": 3-byte date → "YYYY-MM-DD".
             - "somwinmode": Map lookup for summer/winter mode.
@@ -362,6 +364,7 @@ class THZGenericSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
         entity_id_style: str = ENTITY_ID_STYLE_DEFAULT,
         entity_visibility: str = ENTITY_VISIBILITY_DEFAULT,
         entity_id_prefix: str | None = None,
+        power_units: PowerUnitDetector | None = None,
     ) -> None:
         """Initialize a sensor instance with the provided configuration.
 
@@ -375,6 +378,7 @@ class THZGenericSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
                 should_hide_entity()).
             entity_id_prefix: Optional device alias prefix for "fhem"-style
                 entity_ids (see entity_id_style.py).
+            power_units: Unit detection of the "esp_mant_w" power readings.
 
         Note:
             When translation_key is available, only _attr_translation_key is set.
@@ -394,6 +398,9 @@ class THZGenericSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
         self._state_class = e.get("state_class")
         self._nibble = e.get("nibble")
         self._device_id = device_id
+        self._power_units = (
+            power_units if self._decode_type == POWER_DECODE_TYPE else None
+        )
         self._implausible_logged = False
         self._not_connected_logged = False
         self._raw_hex: str | None = None
@@ -493,6 +500,8 @@ class THZGenericSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
                 return to_state(self._decode_type, value)
             if self._decode_type == "hex2error" and isinstance(value, str):
                 return self._translate_fault_list(value)
+            if self._power_units is not None and isinstance(value, float):
+                value = self._power_units.scale(self._entity_name, value)
             return self._discard_implausible(value, raw_bytes)
         except (ValueError, IndexError, TypeError) as err:
             self._read_problem.log(

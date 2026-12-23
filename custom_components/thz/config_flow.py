@@ -31,6 +31,8 @@ from .const import (
     CONF_ENTITY_ID_STYLE,
     CONF_ENTITY_VISIBILITY,
     CONF_FIRMWARE_OVERRIDE,
+    CONF_POWER_UNIT_PEL,
+    CONF_POWER_UNIT_QC,
     CONF_SPLIT_DEVICES,
     CONNECTION_IP,
     CONNECTION_USB,
@@ -49,6 +51,8 @@ from .const import (
     ENTITY_VISIBILITY_LABELS,
     FIRMWARE_OVERRIDE_AUTO,
     FIRMWARE_PROFILE_LABELS,
+    POWER_UNIT_AUTO,
+    POWER_UNIT_LABELS,
     WRITE_GROUP_LABELS,
     get_write_group_for_key,
 )
@@ -465,6 +469,13 @@ class THZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 default=defaults.get(CONF_COOLING_HARDWARE, COOLING_HARDWARE_AUTO),
             )
         ] = _translated_select(COOLING_HARDWARE_LABELS, CONF_COOLING_HARDWARE)
+
+        # Unit of the power readings: "auto" detects it from the readings
+        # (power_unit.py); "w" or "kw" overrides a detection that misjudges.
+        for option in (CONF_POWER_UNIT_QC, CONF_POWER_UNIT_PEL):
+            schema_dict[
+                vol.Optional(option, default=defaults.get(option, POWER_UNIT_AUTO))
+            ] = _translated_select(POWER_UNIT_LABELS, "power_unit")
 
         # Entity ID naming style: purely cosmetic, does not affect device
         # communication. "fhem" only changes HA's suggested_object_id for a

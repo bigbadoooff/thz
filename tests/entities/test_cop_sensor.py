@@ -22,6 +22,7 @@ from custom_components.thz.cop_sensor import (
     _power_field_layout,
     async_setup_cop_sensors,
 )
+from custom_components.thz.power_unit import PowerUnitDetector, power_fields
 from custom_components.thz.register_maps.register_map_manager import (
     RegisterMapManager,
 )
@@ -264,10 +265,25 @@ class TestTHZCurrentCOPSensor:
         assert sensor.native_value == 4.0
 
     def test_pel_in_kw_and_qc_in_w_give_the_real_cop(self):
+        power_units = PowerUnitDetector(
+            MagicMock(), power_fields(RegisterMapManager("539"))
+        )
+        for _ in range(3):
+            power_units.observe(_ISSUE_293_FRAME)
         coord = MagicMock()
         coord.data = _ISSUE_293_FRAME
-        sensor = THZCurrentCOPSensor(coord, "dev1", _QC, _PEL)
+        sensor = THZCurrentCOPSensor(coord, "dev1", _QC, _PEL, power_units=power_units)
         assert sensor.native_value == 4.41
+
+    def test_unknown_pel_unit_gives_no_cop(self):
+        power_units = PowerUnitDetector(
+            MagicMock(), power_fields(RegisterMapManager("539"))
+        )
+        coord = MagicMock()
+        coord.data = _ISSUE_293_FRAME
+        sensor = THZCurrentCOPSensor(coord, "dev1", _QC, _PEL, power_units=power_units)
+        # 8122.9 W / 1.844 is not a COP; it is discarded as out of range.
+        assert sensor.native_value is None
 
     def test_native_value_none_when_no_data(self):
         coord = MagicMock()

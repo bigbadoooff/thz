@@ -31,6 +31,7 @@ from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .devices import assign_subdevices, thz_device_info
+from .power_unit import POWER_DECODE_TYPE, PowerUnitDetector
 from .runtime_data import BlockCoordinator, THZConfigEntry
 from .value_codec import decode_raw_value
 
@@ -113,7 +114,13 @@ async def async_setup_cop_sensors(
         pel = _power_field_layout(register_manager, "actualPower_Pel")
         if qc is not None and pel is not None:
             cop_sensors.append(
-                THZCurrentCOPSensor(power_coordinator, device_id, qc, pel)
+                THZCurrentCOPSensor(
+                    power_coordinator,
+                    device_id,
+                    qc,
+                    pel,
+                    power_units=entry_data.power_units,
+                )
             )
 
     # Check if we have energy sensors for daily/lifetime COP (mainly in fw 439)
@@ -174,7 +181,7 @@ def _has_energy_values(firmware_version: str) -> bool:
     return fw_int >= 439
 
 
-_POWER_DECODE_TYPES = ("esp_mant", "esp_mant_w")
+_POWER_DECODE_TYPES = ("esp_mant", POWER_DECODE_TYPE)
 
 PowerLayout = tuple[int, int, float, str]
 
@@ -239,6 +246,7 @@ class THZCurrentCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
         device_id: str,
         qc_layout: PowerLayout,
         pel_layout: PowerLayout,
+        power_units: PowerUnitDetector | None = None,
     ) -> None:
         """Initialize the current COP sensor.
 
@@ -249,10 +257,13 @@ class THZCurrentCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
                 actualPower_Qc.
             pel_layout: (byte_offset, byte_length, factor, decode_type) of
                 actualPower_Pel.
+            power_units: Unit detection of the "esp_mant_w" power readings,
+                so both readings are in W.
         """
         super().__init__(coordinator)
         self._qc_layout = qc_layout
         self._pel_layout = pel_layout
+        self._power_units = power_units
 
         self._device_id = device_id
         self._attr_unique_id = f"thz_{device_id}_current_cop"
@@ -265,11 +276,14 @@ class THZCurrentCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
         self._attr_translation_key = "current_cop"
         self._attr_has_entity_name = True
 
-    @staticmethod
-    def _read_power(payload: bytes, layout: PowerLayout) -> float:
+    def _read_power(self, payload: bytes, layout: PowerLayout, name: str) -> float:
         offset, length, factor, decode_type = layout
-        value = decode_raw_value(payload[offset : offset + length], decode_type, factor)
-        return float(value)
+        value = float(
+            decode_raw_value(payload[offset : offset + length], decode_type, factor)
+        )
+        if self._power_units is not None and decode_type == POWER_DECODE_TYPE:
+            return self._power_units.scale(name, value)
+        return value
 
     @property
     def native_value(self) -> StateType | float | None:
@@ -292,8 +306,8 @@ class THZCurrentCOPSensor(CoordinatorEntity[BlockCoordinator], SensorEntity):
             return None
 
         try:
-            qc_value = self._read_power(payload, self._qc_layout)
-            pel_value = self._read_power(payload, self._pel_layout)
+            qc_value = self._read_power(payload, self._qc_layout, "actualPower_Qc")
+            pel_value = self._read_power(payload, self._pel_layout, "actualPower_Pel")
         except (ValueError, IndexError, TypeError) as err:
             _LOGGER.debug("Error calculating current COP: %s", err)
             return None
