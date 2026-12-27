@@ -719,6 +719,28 @@ class TestReconfigureSchema:
         assert cooling[0].kwargs["default"] == "present"
 
     @pytest.mark.asyncio
+    async def test_power_unit_fields_keep_the_stored_choice(self, flow):
+        with (
+            _no_serial_ports(),
+            patch.object(config_flow_module.vol, "Optional") as mock_optional,
+        ):
+            await flow.reconfigure_schema(
+                {
+                    "connection_type": CONNECTION_USB,
+                    CONF_DEVICE: "/dev/ttyUSB0",
+                    "power_unit_pel": "kw",
+                }
+            )
+
+        defaults = {
+            c.args[0]: c.kwargs.get("default")
+            for c in mock_optional.call_args_list
+            if c.args
+        }
+        assert defaults["power_unit_qc"] == "auto"
+        assert defaults["power_unit_pel"] == "kw"
+
+    @pytest.mark.asyncio
     async def test_defaults_none_falls_back_to_empty_dict(self, flow):
         with (
             _no_serial_ports(),

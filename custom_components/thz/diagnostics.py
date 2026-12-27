@@ -115,4 +115,9 @@ async def async_get_config_entry_diagnostics(
 
     diagnostics_data["raw_blocks"] = raw_block_data
 
+    # Configured and detected unit (W / kW) of the pxxFB power readings.
+    power_units = entry_data.power_units if entry_data else None
+    if power_units is not None:
+        diagnostics_data["power_units"] = power_units.diagnostics()
+
     return diagnostics_data

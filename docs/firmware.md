@@ -23,6 +23,10 @@ What differs by firmware:
   layout), the ventilation can only be shown, not started, and there are no
   energy values, COP, runtime hours by mode or passive cooling.
 - **Energy values and COP** need 4.39 or newer.
+- **Power readings** (`actualPower_Qc`, `actualPower_Pel`) come in W or kW
+  depending on the device. The unit is detected from the readings; if the
+  detection is wrong, set *Unit of the heat output* or *Unit of the electric
+  power* under Reconfigure. See [protocol.md](protocol.md#float-values-esp_mant).
 - **Cooling:** passive cooling exists on 4.39 and 5.39; active cooling only
   on 5.x devices whose cooling hardware answers at setup.
 - **Controller advisor:** firmware with the heating relative power (5.39,

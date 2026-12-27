@@ -110,25 +110,16 @@ class TestFirmware439PowerScaling:
 
 
 class TestEspMantWatts:
-    """5.39 sends Qc in W and Pel in kW in one frame (issue #293)."""
+    """esp_mant_w decodes like esp_mant; power_unit.py picks the unit."""
 
-    def test_watts_stay_watts(self):
-        raw = bytes.fromhex("45fdd75b")  # actualPower_Qc, 8122.92 W
-        assert decode_raw_value(raw, "esp_mant_w") == 8122.919
+    @pytest.mark.parametrize(
+        ("raw", "value"),
+        [("45fdd75b", 8122.919), ("3fec0832", 1.844)],  # issue #293 Qc / Pel
+    )
+    def test_decodes_the_plain_float(self, raw, value):
+        assert decode_raw_value(bytes.fromhex(raw), "esp_mant_w") == value
 
-    def test_kilowatts_become_watts(self):
-        raw = bytes.fromhex("3fec0832")  # actualPower_Pel, 1.844 kW
-        assert decode_raw_value(raw, "esp_mant_w") == 1844.0
-
-    @pytest.mark.parametrize("value", [0.0, 50.0, 450.0])
-    def test_zero_and_threshold_are_not_scaled(self, value):
-        assert decode_raw_value(struct.pack(">f", value), "esp_mant_w") == value
-
-    def test_just_below_threshold_is_kw(self):
-        assert decode_raw_value(struct.pack(">f", 49.5), "esp_mant_w") == 49500.0
-
-    def test_factor_applies_before_detection(self):
-        # 4.39-style kW scaling first turns 2.24 kW into 2240 W.
+    def test_factor_is_a_divisor(self):
         raw = struct.pack(">f", 2.24)
         assert decode_raw_value(raw, "esp_mant_w", 0.001) == 2240.0
 

@@ -68,6 +68,25 @@ COOLING_HARDWARE_LABELS: dict[str, str] = {
     COOLING_HARDWARE_ABSENT: "Absent",
 }
 
+# Unit of the pxxFB power readings (reconfigure "power_unit_qc" and
+# "power_unit_pel" fields). "auto" detects it from the readings (see
+# power_unit.py); "w" and "kw" force it, for devices the detection misjudges.
+CONF_POWER_UNIT_QC = "power_unit_qc"
+CONF_POWER_UNIT_PEL = "power_unit_pel"
+POWER_UNIT_AUTO = "auto"
+POWER_UNIT_W = "w"
+POWER_UNIT_KW = "kw"
+POWER_UNIT_LABELS: dict[str, str] = {
+    POWER_UNIT_AUTO: "Auto-detect",
+    POWER_UNIT_W: "W",
+    POWER_UNIT_KW: "kW",
+}
+# Reconfigure field of each pxxFB power reading.
+POWER_UNIT_OPTIONS: dict[str, str] = {
+    "actualPower_Qc": CONF_POWER_UNIT_QC,
+    "actualPower_Pel": CONF_POWER_UNIT_PEL,
+}
+
 # Entity ID naming style (config-flow "entity_id_style" field).
 # "default" keeps this integration's own descriptive entity_id slugs
 # (unchanged behaviour). "fhem" instead derives the entity_id from the RAW

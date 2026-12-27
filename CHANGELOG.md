@@ -4,6 +4,30 @@ All notable changes to the THZ integration are documented here.
 
 ---
 
+## [0.7.5] – 2026-12-23
+
+### Bug Fixes
+
+- **No more kW spikes from small power readings** (#295): 0.7.4 took every
+  power reading between 0 and 50 as kW. Devices that send W report such
+  values when the compressor starts or stops, so they showed spikes of
+  several kW, and negative readings became e.g. −6159 W. The unit of
+  `actualPower_Qc` and `actualPower_Pel` is now detected per device and
+  field from several readings in a row and then kept: three readings of 50
+  or more mean W, three positive readings below 50 mean kW. Until the unit
+  is detected, readings are not scaled, and negative readings never are.
+  The detected unit is stored and shown in the diagnostics. Devices that
+  send kW (#293) may show a few small values at the first compressor run
+  after the update.
+
+### Added
+
+- **Reconfigure options "Unit of the heat output" and "Unit of the electric
+  power"**: *Auto-detect* (default), *W* or *kW*, for devices the detection
+  misjudges.
+
+---
+
 ## [0.7.4] – 2026-12-22
 
 ### Bug Fixes

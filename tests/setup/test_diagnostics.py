@@ -204,3 +204,33 @@ class TestDiagnosticsMissingEntryData:
         device._firmware_version = "439"
         result = await async_get_config_entry_diagnostics(hass, config_entry)
         assert result["device"]["firmware_version"] == "439"
+
+
+class TestDiagnosticsPowerUnits:
+    """The configured and detected power units are part of the diagnostics."""
+
+    @pytest.mark.asyncio
+    async def test_includes_power_units(self):
+        from custom_components.thz.power_unit import PowerUnitDetector
+
+        runtime_data = make_runtime_data(device=MagicMock(), coordinators={})
+        runtime_data.power_units = PowerUnitDetector(
+            MagicMock(), {"actualPower_Pel": (51, 4, 1.0)}, {"actualPower_Pel": "kw"}
+        )
+        config_entry = _make_config_entry(runtime_data=runtime_data)
+
+        result = await async_get_config_entry_diagnostics(MagicMock(), config_entry)
+
+        assert result["power_units"] == {
+            "actualPower_Pel": {"configured": "kw", "effective": "kw"}
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_power_units_section_without_detector(self):
+        config_entry = _make_config_entry(
+            runtime_data=make_runtime_data(device=MagicMock(), coordinators={})
+        )
+
+        result = await async_get_config_entry_diagnostics(MagicMock(), config_entry)
+
+        assert "power_units" not in result

@@ -115,10 +115,22 @@ value = struct.unpack('>f', data_bytes)[0]  # Big-endian float
 ```
 
 The power readings `actualPower_Qc` and `actualPower_Pel` in `pxxFB` use
-`esp_mant_w`. Firmware sends them in W or in kW, and 5.39 mixes both in the
-same frame. A running compressor draws at least 450 W, and no device delivers
-50 kW of heat, so `esp_mant_w` takes a value above 0 and below 50 as kW and
-multiplies it by 1000.
+`esp_mant_w`: they decode like `esp_mant`, but the unit is W on some devices
+and kW on others, even within one frame and one firmware.
+`custom_components/thz/power_unit.py` detects it per device and field:
+
+- Three readings in a row of 50 or more mean W. A device that sends kW never
+  reaches 50: the compressor draws a few kW at most and no device delivers
+  50 kW of heat. W is final once it is detected.
+- Three positive readings in a row below 50 mean kW, as long as no unit is
+  detected yet. Devices that send W report small values only alone, when the
+  compressor starts or stops, and 230 W or more while it runs.
+- Until a field is detected, its readings are not scaled. Negative readings
+  are never scaled.
+
+The result is stored per config entry. *Unit of the heat output* and *Unit
+of the electric power* under Reconfigure replace the detection with W or kW.
+Firmware 4.39 does not use detection; it always converts kW to W.
 
 ## Byte Order Considerations
 

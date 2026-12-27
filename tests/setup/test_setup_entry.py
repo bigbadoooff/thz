@@ -8,6 +8,7 @@ returns a fully-controllable fake coordinator instance.
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -142,6 +143,45 @@ class TestAsyncSetupEntry:
 
         assert created
         assert all(kwargs["config_entry"] is entry for kwargs in created)
+
+    @pytest.mark.asyncio
+    async def test_power_units_watch_the_pxxfb_polls(self):
+        from custom_components.thz.register_maps.register_map_manager import (
+            RegisterMapManager,
+        )
+
+        hass = _mock_hass()
+        entry = _mock_config_entry(power_unit_pel="kw")
+        device = _fake_device()
+        device.register_map_manager = RegisterMapManager("539")
+        coordinator = _fake_coordinator()
+
+        with _patched_setup(
+            device=device, coordinator_factory=lambda *a, **kw: coordinator
+        ):
+            await thz_module.async_setup_entry(hass, entry)
+
+        power_units = entry.runtime_data.power_units
+        assert power_units.unit("actualPower_Pel") == "kw"
+        assert power_units.unit("actualPower_Qc") == "auto"
+        listener = coordinator.async_add_listener.call_args.args[0]
+        coordinator.data = bytes(47) + struct.pack(">f", 2000.0) + bytes(30)
+        for _ in range(3):
+            listener()
+        assert power_units.unit("actualPower_Qc") == "w"
+
+    @pytest.mark.asyncio
+    async def test_no_power_units_without_power_fields(self):
+        hass = _mock_hass()
+        entry = _mock_config_entry()
+
+        with _patched_setup(
+            device=_fake_device(),
+            coordinator_factory=lambda *a, **kw: _fake_coordinator(),
+        ):
+            await thz_module.async_setup_entry(hass, entry)
+
+        assert entry.runtime_data.power_units is None
 
     @pytest.mark.asyncio
     async def test_usb_setup_success(self):
@@ -497,9 +537,11 @@ class TestAsyncRemoveEntry:
 
         mock_get.return_value.async_remove.assert_any_call("sensor.thz_a")
         mock_get.return_value.async_remove.assert_any_call("sensor.thz_b")
-        # The daily energy counter state of the entry is deleted.
-        assert store_cls.call_args.args[2] == "thz.daily_energy.entry1"
-        store_cls.return_value.async_remove.assert_awaited_once()
+        # The daily energy counter state and the detected power units of the
+        # entry are deleted.
+        keys = [call.args[2] for call in store_cls.call_args_list]
+        assert keys == ["thz.daily_energy.entry1", "thz.power_unit.entry1"]
+        assert store_cls.return_value.async_remove.await_count == 2
 
 
 class TestCleanupOrphanedEntities:

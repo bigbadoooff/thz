@@ -156,11 +156,15 @@
           "entity_visibility": "Entity Visibility",
           "firmware_override": "Firmware Override",
           "cooling_hardware": "Cooling hardware",
-          "auto_sync_clock": "Auto-Sync Clock"
+          "auto_sync_clock": "Auto-Sync Clock",
+          "power_unit_qc": "Unit of the heat output",
+          "power_unit_pel": "Unit of the electric power"
         },
         "data_description": {
           "split_devices": "Group the entities into sub-devices (heating circuits, hot water, ventilation, compressor, solar, cooling). Changes the displayed entity names; entity IDs stay the same.",
-          "cooling_hardware": "Whether the heat pump has active cooling (firmware 5.x and later). Auto-detect reads the cooling switch and the cooling energy counter; choose Present or Absent if it guesses wrong."
+          "cooling_hardware": "Whether the heat pump has active cooling (firmware 5.x and later). Auto-detect reads the cooling switch and the cooling energy counter; choose Present or Absent if it guesses wrong.",
+          "power_unit_qc": "Unit in which the heat pump sends the heat output (actualPower_Qc). Auto-detect learns it from the readings; choose W or kW if it guesses wrong. Not used on firmware 4.39 and 2.x.",
+          "power_unit_pel": "Unit in which the heat pump sends the electric power (actualPower_Pel). Auto-detect learns it from the readings; choose W or kW if it guesses wrong. Not used on firmware 4.39 and 2.x."
         }
       },
       "setup_ip": {
@@ -3039,6 +3043,13 @@
       "options": {
         "ip": "Network (ser2net)",
         "usb": "USB / Serial"
+      }
+    },
+    "power_unit": {
+      "options": {
+        "auto": "Auto-detect",
+        "w": "W",
+        "kw": "kW"
       }
     }
   },
